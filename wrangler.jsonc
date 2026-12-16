@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agent-mail",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  // The mailbox is one SQLite-backed Durable Object: no database to create.
+  "durable_objects": {
+    "bindings": [{ "name": "MAILBOX", "class_name": "Mailbox" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mailbox"] }],
+  // Daily clean-up of mail older than RETENTION_DAYS.
+  "triggers": { "crons": ["17 9 * * *"] },
+  "vars": { "RETENTION_DAYS": "30" },
+  // Lets the Worker serve the curl script at /cli.
+  "rules": [{ "type": "Text", "globs": ["**/*.sh"], "fallthrough": true }],
+  "observability": { "enabled": true }
+}

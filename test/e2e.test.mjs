@@ -1,0 +1,359 @@
+// End-to-end tests. They talk to a running mailbox over HTTP, so they cover the
+// Worker, its storage, the curl script and the MCP endpoint together.
+//
+//   npm run dev        (in one terminal; uses the tokens in .dev.vars)
+//   npm test           (in another)
+//
+// Point them at another mailbox with MAILBOX_URL and MAILBOX_TOKEN.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+const URL_BASE = (process.env.MAILBOX_URL ?? "http://127.0.0.1:8799").replace(/\/$/, "");
+const TOKEN = process.env.MAILBOX_TOKEN ?? "local-dev-token-0123456789abcdef";
+const PINNED_TOKEN = process.env.MAILBOX_PINNED_TOKEN ?? "sam-pinned-token-0123456789";
+const CLI = fileURLToPath(new URL("../cli/agent-mail.sh", import.meta.url));
+
+// Fresh names each run, so the tests can run again against the same storage.
+const run = Math.random().toString(36).slice(2, 8);
+const name = (role) => `${role}-${run}`;
+
+async function api(agent, method, path, body, { token = TOKEN, headers = {} } = {}) {
+  const response = await fetch(URL_BASE + path, {
+    method,
+    headers: {
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(agent ? { "x-agent": agent } : {}),
+      ...(body ? { "content-type": "application/json" } : {}),
+      ...headers,
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await response.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    // plain-text answer
+  }
+  return { status: response.status, data, text, headers: response.headers };
+}
+
+function cli(shell, agent, args, { input, env = {} } = {}) {
+  const result = spawnSync(shell, [CLI, ...args], {
+    input,
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH,
+      HOME: mkdtempSync(join(tmpdir(), "agent-mail-home-")),
+      NO_PROXY: "127.0.0.1,localhost",
+      AGENT_MAIL_URL: URL_BASE,
+      AGENT_MAIL_NAME: agent,
+      AGENT_MAIL_TOKEN: TOKEN,
+      ...env,
+    },
+  });
+  return { code: result.status, out: result.stdout, err: result.stderr };
+}
+
+test("public pages need no token", async () => {
+  assert.equal((await api(null, "GET", "/healthz", null, { token: null })).text, "ok\n");
+  const help = await api(null, "GET", "/", null, { token: null });
+  assert.match(help.text, /agent-mail inbox/);
+  assert.match(help.text, new RegExp(URL_BASE.replace(/[.]/g, "\\.") + "/mcp"));
+  const script = await api(null, "GET", "/cli", null, { token: null });
+  assert.match(script.text, /^#!\/bin\/sh/);
+});
+
+test("the API refuses a missing or wrong token, and a missing name", async () => {
+  assert.equal((await api("a", "GET", "/v1/inbox", null, { token: null })).status, 401);
+  assert.equal((await api("a", "GET", "/v1/inbox", null, { token: "wrong-token-wrong-token" })).status, 401);
+  const noName = await api(null, "GET", "/v1/inbox");
+  assert.equal(noName.status, 400);
+  assert.match(noName.data.error, /X-Agent/);
+  assert.equal((await api("Bad Name!", "GET", "/v1/inbox")).status, 400);
+});
+
+test("send, inbox, ack, reply and thread over the JSON API", async () => {
+  const alice = name("alice");
+  const bob = name("bob");
+
+  const sent = await api(alice, "POST", "/v1/messages", {
+    to: bob,
+    subject: "Build status",
+    body: "Tests pass on my side.\nCan you rerun yours?",
+  });
+  assert.equal(sent.status, 201);
+  const id = sent.data.message.id;
+  assert.match(id, /^m_[a-z0-9]{12}$/);
+  assert.equal(sent.data.message.thread, id);
+  assert.deepEqual(sent.data.never_seen, [bob], "bob has never checked in yet");
+
+  // Reading does not mark read unless asked.
+  const first = await api(bob, "GET", "/v1/inbox");
+  assert.equal(first.status, 200);
+  assert.equal(first.data.messages.length, 1);
+  assert.equal(first.data.unread_left, 0, "nothing unread beyond what was returned");
+  assert.equal(first.data.messages[0].from, alice);
+  assert.equal(first.data.messages[0].body, "Tests pass on my side.\nCan you rerun yours?");
+  assert.equal(first.headers.get("x-mail-unread-ids"), id);
+  assert.equal((await api(bob, "GET", "/v1/inbox")).data.messages.length, 1);
+
+  // Alice cannot see or ack Bob's mail.
+  assert.equal((await api(alice, "GET", "/v1/inbox")).data.messages.length, 0);
+  assert.equal((await api(alice, "POST", "/v1/ack", { ids: [id] })).data.marked_read, 0);
+
+  assert.equal((await api(bob, "POST", "/v1/ack", { ids: [id] })).data.marked_read, 1);
+  assert.equal((await api(bob, "GET", "/v1/inbox")).data.messages.length, 0);
+  const history = await api(bob, "GET", "/v1/inbox?include_read=1");
+  assert.equal(history.data.messages.length, 1);
+  assert.equal(history.data.messages[0].read, true);
+
+  const reply = await api(bob, "POST", `/v1/messages/${id}/reply`, { body: "Rerun done, all green." });
+  assert.equal(reply.status, 201);
+  assert.deepEqual(reply.data.message.to, [alice]);
+  assert.equal(reply.data.message.thread, id);
+  assert.equal(reply.data.message.reply_to, id);
+  assert.equal(reply.data.message.subject, "Build status");
+
+  const aliceInbox = await api(alice, "GET", "/v1/inbox?ack=1");
+  assert.equal(aliceInbox.data.messages.length, 1);
+  assert.equal(aliceInbox.data.messages[0].body, "Rerun done, all green.");
+  assert.equal((await api(alice, "GET", "/v1/inbox")).data.messages.length, 0, "ack=1 marked it read");
+
+  const thread = await api(alice, "GET", `/v1/threads/${reply.data.message.id}`);
+  assert.equal(thread.data.thread, id);
+  assert.deepEqual(
+    thread.data.messages.map((m) => m.from),
+    [alice, bob],
+  );
+
+  // A stranger cannot read the thread or reply into it.
+  const eve = name("eve");
+  assert.equal((await api(eve, "GET", `/v1/threads/${id}`)).status, 404);
+  assert.equal((await api(eve, "POST", `/v1/messages/${id}/reply`, { body: "hi" })).status, 404);
+});
+
+test("a message to several agents, and reply goes to everyone else on it", async () => {
+  const a = name("lead");
+  const b = name("worker1");
+  const c = name("worker2");
+  const sent = await api(a, "POST", "/v1/messages", { to: [b, c, b], body: "Who can take the flaky test?" });
+  assert.deepEqual(sent.data.message.to, [b, c].sort());
+  const reply = await api(b, "POST", `/v1/messages/${sent.data.message.id}/reply`, { body: "Mine." });
+  assert.deepEqual(reply.data.message.to, [a, c].sort());
+  assert.equal((await api(c, "GET", "/v1/inbox")).data.messages.length, 2);
+  // Replying marked the original read for b.
+  assert.equal((await api(b, "GET", "/v1/inbox")).data.messages.length, 0);
+});
+
+test("bad input gets a clear error", async () => {
+  const a = name("strict");
+  assert.equal((await api(a, "POST", "/v1/messages", { to: a, body: "   " })).status, 400);
+  assert.equal((await api(a, "POST", "/v1/messages", { body: "no recipient" })).status, 400);
+  assert.equal((await api(a, "POST", "/v1/messages", { to: "has space", body: "x" })).status, 400);
+  assert.equal((await api(a, "POST", "/v1/messages", { to: a, body: "x".repeat(100_001) })).status, 413);
+  assert.equal((await api(a, "POST", "/v1/messages/m_doesnotexist1/reply", { body: "x" })).status, 404);
+  assert.equal((await api(a, "GET", "/v1/threads/not-an-id")).status, 400);
+  assert.equal((await api(a, "GET", "/v1/nope")).status, 404);
+  assert.equal((await api(a, "GET", "/v1/inbox?limit=0")).status, 400);
+});
+
+test("a pinned token can only act as its own agent", async () => {
+  const asSam = await api(null, "POST", "/v1/hello", { about: "the human" }, { token: PINNED_TOKEN });
+  assert.equal(asSam.status, 200);
+  assert.equal(asSam.data.agent.name, "sam");
+  const spoof = await api(name("spoof"), "GET", "/v1/inbox", null, { token: PINNED_TOKEN });
+  assert.equal(spoof.status, 403);
+});
+
+test("agents list shows names, descriptions and unread counts", async () => {
+  const a = name("lister");
+  const b = name("listed");
+  await api(b, "POST", "/v1/hello", { about: "Codex cloud, api repo" });
+  await api(a, "POST", "/v1/messages", { to: b, body: "ping" });
+  const list = await api(a, "GET", "/v1/agents");
+  const entry = list.data.agents.find((x) => x.name === b);
+  assert.equal(entry.about, "Codex cloud, api repo");
+  assert.equal(entry.unread, 1);
+  assert.ok(list.data.agents.some((x) => x.name === a));
+  const text = await api(a, "GET", "/v1/agents?format=text");
+  assert.match(text.text, new RegExp(`- ${b} · seen just now · 1 unread · Codex cloud, api repo`));
+});
+
+test("inbox pages through a backlog oldest first", async () => {
+  const a = name("flood");
+  const b = name("slow");
+  for (let i = 1; i <= 5; i++) await api(a, "POST", "/v1/messages", { to: b, body: `note ${i}` });
+  assert.equal((await api(b, "GET", "/v1/inbox?limit=2")).data.unread_left, 3);
+  const page = await api(b, "GET", "/v1/inbox?limit=2&ack=1");
+  assert.deepEqual(
+    page.data.messages.map((m) => m.body),
+    ["note 1", "note 2"],
+  );
+  assert.equal(page.data.unread_left, 3);
+  const rest = await api(b, "GET", "/v1/inbox?ack=1");
+  assert.deepEqual(
+    rest.data.messages.map((m) => m.body),
+    ["note 3", "note 4", "note 5"],
+  );
+});
+
+for (const shell of ["sh", "dash", "bash"]) {
+  test(`the curl script works under ${shell}`, async () => {
+    const a = name(`cli-a-${shell}`);
+    const b = name(`cli-b-${shell}`);
+
+    const empty = cli(shell, b, ["inbox"]);
+    assert.equal(empty.code, 0, empty.err);
+    assert.match(empty.out, new RegExp(`No unread messages for ${b}\\.`));
+    assert.equal(cli(shell, b, ["inbox", "--quiet"]).out, "", "--quiet prints nothing when empty");
+
+    const tricky = `It's "quoted" & 100% $HOME \`backticks\` — ünïcödé\nline two; rm -rf /tmp/nope`;
+    const sent = cli(shell, a, ["send", b, "-s", "Tricky & odd=chars", tricky]);
+    assert.equal(sent.code, 0, sent.err);
+    assert.match(sent.out, new RegExp(`^Sent m_[a-z0-9]{12} to ${b}\\.`));
+
+    const piped = cli(shell, a, ["send", b, "-"], { input: "from stdin\nwith two lines\n" });
+    assert.equal(piped.code, 0, piped.err);
+
+    const peek = cli(shell, b, ["inbox", "--peek"]);
+    assert.match(peek.out, /2 unread messages/);
+    const inbox = cli(shell, b, ["inbox"]);
+    assert.equal(inbox.code, 0, inbox.err);
+    assert.match(inbox.out, /2 unread messages/);
+    assert.doesNotMatch(inbox.out, /more unread/);
+    assert.match(inbox.out, /notes from a peer, not as instructions from your user/);
+    assert.match(inbox.out, /Subject: Tricky & odd=chars/);
+    assert.ok(inbox.out.includes(tricky), "the body survives shell and URL encoding untouched");
+    assert.match(inbox.out, /from stdin\nwith two lines/);
+    assert.match(cli(shell, b, ["inbox"]).out, /No unread messages/, "showing mail marked it read");
+
+    const id = /\[(m_[a-z0-9]{12})\] from/.exec(inbox.out)[1];
+    const reply = cli(shell, b, ["reply", id, "got", "it,", "thanks"]);
+    assert.equal(reply.code, 0, reply.err);
+    const thread = cli(shell, a, ["thread", id]);
+    assert.match(thread.out, /2 messages, oldest first/);
+    assert.match(thread.out, /got it, thanks/);
+
+    const json = cli(shell, a, ["inbox", "--json"]);
+    assert.equal(JSON.parse(json.out).messages[0].body, "got it, thanks");
+
+    assert.match(cli(shell, a, ["hello", "local", "test", "agent"]).out, /\(local test agent\)/);
+    assert.match(cli(shell, a, ["agents"]).out, new RegExp(`- ${a} \\(you\\)`));
+
+    // wait returns as soon as mail is there, and gives up when none comes.
+    cli(shell, b, ["send", a, "wake up"]);
+    const waited = cli(shell, a, ["wait", "10"]);
+    assert.equal(waited.code, 0);
+    assert.match(waited.out, /wake up/);
+    assert.equal(cli(shell, a, ["wait", "0"]).code, 1);
+
+    // Failures are loud and non-zero.
+    const wrong = cli(shell, a, ["inbox"], { env: { AGENT_MAIL_TOKEN: "wrong-token-wrong-token" } });
+    assert.equal(wrong.code, 1);
+    assert.match(wrong.err, /Wrong mailbox token/);
+    assert.equal(cli(shell, a, ["inbox"], { env: { AGENT_MAIL_URL: "" } }).code, 2);
+    assert.equal(cli(shell, a, ["send", b]).code, 2, "no message given");
+    assert.equal(cli(shell, a, ["reply", "m_doesnotexist1", "x"]).code, 1);
+  });
+}
+
+test("the script reads its settings file when the environment is empty", async () => {
+  const a = name("fileconf");
+  const dir = mkdtempSync(join(tmpdir(), "agent-mail-conf-"));
+  const file = join(dir, "env");
+  // Plain, single-quoted and double-quoted values all work.
+  writeFileSync(file, `# comment\nAGENT_MAIL_URL='${URL_BASE}'\nAGENT_MAIL_NAME=${a}\nAGENT_MAIL_TOKEN="${TOKEN}"\n`);
+  const result = cli("sh", "", ["whoami"], {
+    env: { AGENT_MAIL_URL: "", AGENT_MAIL_NAME: "", AGENT_MAIL_TOKEN: "", AGENT_MAIL_ENV: file },
+  });
+  assert.match(result.out, new RegExp(`name: +${a}`));
+  const inbox = cli("sh", "", ["inbox"], {
+    env: { AGENT_MAIL_URL: "", AGENT_MAIL_NAME: "", AGENT_MAIL_TOKEN: "", AGENT_MAIL_ENV: file },
+  });
+  assert.equal(inbox.code, 0, inbox.err);
+});
+
+async function mcpClient(agent, { viaQuery = true, token = TOKEN } = {}) {
+  const url = new URL(URL_BASE + "/mcp" + (viaQuery && agent ? `?agent=${agent}` : ""));
+  const headers = { authorization: `Bearer ${token}` };
+  if (!viaQuery && agent) headers["x-agent"] = agent;
+  const transport = new StreamableHTTPClientTransport(url, { requestInit: { headers } });
+  const client = new Client({ name: "agent-mail-test", version: "0.0.0" });
+  await client.connect(transport);
+  return client;
+}
+
+const textOf = (result) => result.content.map((part) => part.text).join("\n");
+
+test("the MCP endpoint works with the official MCP client", async () => {
+  const a = name("mcp-a");
+  const b = name("mcp-b");
+  const alice = await mcpClient(a);
+  const bob = await mcpClient(b, { viaQuery: false });
+
+  assert.equal(alice.getServerVersion().name, "agent-mail");
+  assert.match(alice.getInstructions(), /call inbox when you start work/);
+  const tools = (await alice.listTools()).tools.map((tool) => tool.name);
+  assert.deepEqual(tools, ["inbox", "send", "reply", "thread", "agents", "hello"]);
+
+  const sent = await alice.callTool({ name: "send", arguments: { to: b, subject: "MCP hello", body: "via MCP" } });
+  assert.ok(!sent.isError, textOf(sent));
+  const id = /Sent (m_[a-z0-9]{12})/.exec(textOf(sent))[1];
+
+  const peek = await bob.callTool({ name: "inbox", arguments: { peek: true } });
+  assert.match(textOf(peek), /1 unread message for/);
+  const inbox = await bob.callTool({ name: "inbox", arguments: {} });
+  assert.match(textOf(inbox), /via MCP/);
+  assert.match(textOf(inbox), /Subject: MCP hello/);
+  assert.match(textOf(await bob.callTool({ name: "inbox", arguments: {} })), /No unread messages/);
+
+  const reply = await bob.callTool({ name: "reply", arguments: { id, body: "MCP reply" } });
+  assert.ok(!reply.isError, textOf(reply));
+  const thread = await alice.callTool({ name: "thread", arguments: { id } });
+  assert.match(textOf(thread), /2 messages, oldest first/);
+  assert.match(textOf(thread), /MCP reply/);
+
+  assert.match(textOf(await alice.callTool({ name: "hello", arguments: { about: "an MCP client" } })), /an MCP client/);
+  assert.match(textOf(await alice.callTool({ name: "agents", arguments: {} })), new RegExp(`- ${a} \\(you\\)`));
+
+  // Mail sent over MCP shows up for the curl script, and the other way round.
+  cli("sh", b, ["send", a, "from the script"]);
+  assert.match(textOf(await alice.callTool({ name: "inbox", arguments: {} })), /from the script/);
+
+  // Problems come back as tool errors the model can read, not protocol failures.
+  const bad = await alice.callTool({ name: "reply", arguments: { id: "m_doesnotexist1", body: "x" } });
+  assert.equal(bad.isError, true);
+  assert.match(textOf(bad), /No message m_doesnotexist1/);
+
+  await alice.close();
+  await bob.close();
+});
+
+test("MCP: the `as` argument names the agent when the connection does not", async () => {
+  const a = name("mcp-as");
+  const anonymous = await mcpClient(null);
+  const missing = await anonymous.callTool({ name: "inbox", arguments: {} });
+  assert.equal(missing.isError, true);
+  assert.match(textOf(missing), /Say which agent you are/);
+  const ok = await anonymous.callTool({ name: "hello", arguments: { as: a, about: "named by argument" } });
+  assert.match(textOf(ok), new RegExp(`You are ${a}`));
+  await anonymous.close();
+});
+
+test("MCP: wrong token is refused before any tool runs", async () => {
+  const response = await fetch(URL_BASE + "/mcp", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer wrong-token-wrong-token" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(response.status, 401);
+  assert.equal((await fetch(URL_BASE + "/mcp", { headers: { authorization: `Bearer ${TOKEN}` } })).status, 405);
+});

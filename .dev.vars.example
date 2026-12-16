@@ -1,0 +1,3 @@
+# Local test settings for `npm run dev`. Copy to .dev.vars. Never use these values on the deployed mailbox.
+MAILBOX_TOKEN=local-dev-token-0123456789abcdef
+AGENT_TOKENS={"sam":"sam-pinned-token-0123456789"}

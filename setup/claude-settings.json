@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "agent-mail inbox --quiet 2>/dev/null || true", "timeout": 30 }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "agent-mail inbox --quiet 2>/dev/null || true", "timeout": 30 }
+        ]
+      }
+    ]
+  }
+}

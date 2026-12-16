@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "agent-mail": {
+      "type": "http",
+      "url": "${AGENT_MAIL_URL}/mcp?agent=${AGENT_MAIL_NAME}",
+      "headers": { "Authorization": "Bearer ${AGENT_MAIL_TOKEN}" }
+    }
+  }
+}
