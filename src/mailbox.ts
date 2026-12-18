@@ -1,8 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import {
-  offerAgainBody,
   offerMessageBody,
   offerSubject,
+  teamOfferAgainBody,
   MAILBOX_SENDER,
   WHOLE_TEAM,
   type Offer,
@@ -460,8 +460,9 @@ export class Mailbox extends DurableObject {
   /**
    * Apply the offer deadlines that have passed: an unclaimed offer expires, and a claim
    * with no update from its claimer returns to offered. Each change leaves a notice on
-   * the offer's thread; a team offer that returned is announced to the whole team again. The alarm runs this at the earliest deadline; reads and claims
-   * also run it, so a late alarm never shows a stale state.
+   * the offer's thread; a team offer that returned is announced to the whole team again.
+   * The alarm runs this at the earliest deadline; reads and claims also run it, so a late
+   * alarm never shows a stale state.
    */
   private applyDueTimers(now: number): number {
     const due = this.sql
@@ -488,7 +489,7 @@ export class Mailbox extends DurableObject {
           MAILBOX_SENDER,
           [...new Set([claimer, row.sender])],
           toTeam ? "Available again, a claim went stale" : "Claim went stale",
-          toTeam ? `${lost}\n\n${offerAgainBody({ ...row, to: WHOLE_TEAM })}` : lost,
+          toTeam ? `${lost}\n\n${teamOfferAgainBody(row)}` : lost,
           now,
           toTeam ? this.teamOf(row.sender_member) : [],
         );
