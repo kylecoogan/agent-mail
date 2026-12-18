@@ -1,17 +1,23 @@
 import cliScript from "../cli/agent-mail.sh";
+import { handleAdmin } from "./admin";
 import { authenticate, identify } from "./auth";
 import {
   aboutText,
+  alertCursor,
   bodyText,
   HttpError,
   limitNumber,
+  sinceSeconds,
   mailbox,
   messageId,
   recipients,
   renderAgents,
+  renderAlerts,
   renderInbox,
+  renderMessage,
   renderSent,
   renderThread,
+  retentionDays,
   subjectText,
   truthy,
   unwrap,
@@ -19,8 +25,12 @@ import {
 } from "./core";
 import { helpText } from "./help";
 import { handleMcp } from "./mcp";
+import { offeredTo, offerInput, offerStateFilter, renderOffer, renderOffers } from "./offers";
 
 export { Mailbox } from "./mailbox";
+
+// sh fails on CR, so serve LF even when deployed from a Windows (CRLF) checkout.
+const CLI_SCRIPT = cliScript.replace(/\r\n?/g, "\n");
 
 const MAX_REQUEST_CHARS = 400_000;
 const REPLY_HINT = 'Answer one with: agent-mail reply <id> "your reply"';
@@ -78,11 +88,15 @@ function idList(raw: unknown): string[] {
 }
 
 async function handleApi(request: Request, env: Env, url: URL, asText: boolean): Promise<Response> {
+  const path = url.pathname.replace(/\/+$/, "");
+  const route = `${request.method} ${path}`;
+  if (path === "/v1/admin" || path.startsWith("/v1/admin/")) {
+    const reply = await handleAdmin(request, env, route, () => readParams(request));
+    return respond(asText, reply.text, reply.data, reply.status);
+  }
   const auth = await authenticate(request, env);
   const me = identify(auth, request.headers.get("x-agent") ?? url.searchParams.get("agent"));
   const box = mailbox(env);
-  const path = url.pathname.replace(/\/+$/, "");
-  const route = `${request.method} ${path}`;
   let match: RegExpExecArray | null;
 
   if (route === "GET /v1/inbox") {
@@ -137,6 +151,66 @@ async function handleApi(request: Request, env: Env, url: URL, asText: boolean):
     });
   }
 
+  if (route === "POST /v1/offers") {
+    const params = await readParams(request);
+    const result = unwrap(await box.createOffer(me, offerInput(params)));
+    return respond(
+      asText,
+      `Offered ${result.offer.id} to ${offeredTo(result.offer.to)}; it expires unclaimed ${result.offer.expires_at}.`,
+      { offer: result.offer, message: result.message },
+      201,
+    );
+  }
+
+  if (route === "GET /v1/offers") {
+    const filter = offerStateFilter(url.searchParams.get("state"));
+    const result = unwrap(await box.listOffers(me, filter, limitNumber(url.searchParams.get("limit"))));
+    return respond(asText, renderOffers(me, result.offers, filter), { agent: me, offers: result.offers });
+  }
+
+  if ((match = /^POST \/v1\/offers\/([^/]+)\/claim$/.exec(route))) {
+    const result = unwrap(await box.claimOffer(me, messageId(match[1])));
+    const o = result.offer;
+    return respond(
+      asText,
+      `You claimed ${o.id}. Post updates and the result on its thread; with no message from you by ${o.claim_stale_at} it returns to offered.`,
+      { offer: o, message: result.message },
+    );
+  }
+
+  if ((match = /^POST \/v1\/offers\/([^/]+)\/(done|decline)$/.exec(route))) {
+    const outcome = match[2] === "done" ? "done" : "declined";
+    const params = await readParams(request);
+    const body = bodyText(params.body, outcome === "done" ? "result" : "reason");
+    const unclaimedOnly = outcome === "declined" && truthy(params.unclaimed_only);
+    const result = unwrap(await box.finishOffer(me, messageId(match[1]), outcome, body, unclaimedOnly));
+    const o = result.offer;
+    const text = result.state_changed
+      ? `Offer ${o.id} is ${o.state}; ${result.message.to.join(", ")} will see it on the thread.`
+      : result.repeated
+        ? `You already passed on ${o.id} for that reason, so nothing new was sent; the offer stays ${o.state}.`
+        : `Kept your message on ${o.id}'s thread; the offer stays ${o.state}.`;
+    return respond(asText, text, { offer: o, message: result.message, state_changed: result.state_changed });
+  }
+
+  if ((match = /^GET \/v1\/offers\/([^/]+)$/.exec(route))) {
+    const result = unwrap(await box.getOffer(me, messageId(match[1])));
+    return respond(
+      asText,
+      renderOffer(result.offer, result.messages, (m) => renderMessage(m, me)) + `\n\n${REPLY_HINT}`,
+      { offer: result.offer, messages: result.messages },
+    );
+  }
+
+  if (route === "GET /v1/alerts") {
+    const params = url.searchParams;
+    const after = alertCursor(params.get("after"));
+    const result = unwrap(await box.alerts(me, after, sinceSeconds(params.get("since_seconds")), limitNumber(params.get("limit"))));
+    return respond(asText, renderAlerts(result.alerts), { agent: me, alerts: result.alerts, cursor: result.cursor }, 200, {
+      "x-mail-cursor": String(result.cursor),
+    });
+  }
+
   if (route === "GET /v1/agents") {
     const result = unwrap(await box.agents(me));
     return respond(asText, renderAgents(me, result.agents), { agent: me, agents: result.agents });
@@ -165,9 +239,9 @@ export default {
       if (url.pathname.startsWith("/v1/")) return await handleApi(request, env, url, asText);
       if (request.method === "GET" || request.method === "HEAD") {
         const plain = { "content-type": "text/plain; charset=utf-8" };
-        if (url.pathname === "/") return new Response(helpText(url.origin), { headers: plain });
+        if (url.pathname === "/") return new Response(helpText(url.origin, retentionDays(env)), { headers: plain });
         if (url.pathname === "/healthz") return new Response("ok\n", { headers: plain });
-        if (url.pathname === "/cli") return new Response(cliScript, { headers: plain });
+        if (url.pathname === "/cli") return new Response(CLI_SCRIPT, { headers: plain });
       }
       throw new HttpError(404, `Nothing at ${url.pathname}. GET / explains this service.`);
     } catch (error) {
@@ -182,8 +256,7 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
-    const days = Number(env.RETENTION_DAYS ?? "30");
-    const result = await mailbox(env).purge(Number.isFinite(days) && days > 0 ? days : 30);
+    const result = await mailbox(env).purge(retentionDays(env));
     console.log(`purge: ${JSON.stringify(result)}`);
   },
 } satisfies ExportedHandler<Env>;

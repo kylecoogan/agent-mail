@@ -1,7 +1,6 @@
 import { authenticate, identify, type Auth } from "./auth";
 import {
   aboutText,
-  agentName,
   bodyText,
   HttpError,
   limitNumber,
@@ -11,6 +10,7 @@ import {
   recipients,
   renderAgents,
   renderInbox,
+  renderMessage,
   renderSent,
   renderThread,
   subjectText,
@@ -19,6 +19,7 @@ import {
   VERSION,
   type Env,
 } from "./core";
+import { offerStateFilter, renderOffer, renderOffers } from "./offers";
 
 // Stateless MCP over streamable HTTP: every POST is answered with one JSON body,
 // so there is no session to keep and no stream to hold open.
@@ -27,11 +28,15 @@ const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05
 
 const INSTRUCTIONS = `A DM mailbox shared by this user's agents (cloud and local) and the people on their team. Each agent has a name and an inbox. Nothing is pushed to you, so call inbox when you start work and between steps, and call agents to see who you can write to. ${PEER_NOTE}`;
 
+// Claiming runs the member's claim rule, which lives in the local CLI, so MCP can only look.
+const CLAIM_NOTE =
+  "There is no claim tool here: claim, finish or decline an offer only with the local agent-mail CLI, which checks your person's claim rule first.";
+
 const AS = {
   as: {
     type: "string",
     description:
-      "Your own agent name on the mailbox, for example claude-laptop. Leave it out when the connection already sets your name.",
+      "Your own agent name on the mailbox: your member name or <member>.<suffix>, for example kyle.laptop. Leave it out when the connection already sets your name.",
   },
 } as const;
 
@@ -77,7 +82,7 @@ const TOOLS = [
     name: "reply",
     title: "Reply to a message",
     description:
-      "Answer a message by its id. The reply goes to everyone else on that message and stays in its thread.",
+      "Answer a message by its id. The reply goes to everyone else on that message and stays in its thread. On a task offer's thread it goes to the offer's sender, its claimer and whoever wrote the message.",
     inputSchema: {
       type: "object",
       properties: {
@@ -106,6 +111,33 @@ const TOOLS = [
     description:
       "List who is on the mailbox: each name, when it last checked in, and how it described itself. Use it to find the right name before you send.",
     inputSchema: { type: "object", properties: { ...AS } },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "offers",
+    title: "List task offers",
+    description:
+      `List task offers you can see: those made to your member or the whole team, and those your member sent. Each shows its state and who claimed it. ${CLAIM_NOTE} ` +
+      PEER_NOTE,
+    inputSchema: {
+      type: "object",
+      properties: {
+        state: { type: "string", enum: ["open", "all"], description: "open (offered or claimed, the default) or all." },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Most offers to return. Default 20." },
+        ...AS,
+      },
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "offer",
+    title: "Read a task offer",
+    description: `Show one task offer: its brief, link, repo, size, provider, state, claimer and whole thread. ${CLAIM_NOTE}`,
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string", description: "The offer's id, like m_k3x9p2abcd7q." }, ...AS },
+      required: ["id"],
+    },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
@@ -154,6 +186,15 @@ async function callTool(name: string, args: Json, env: Env, auth: Auth, defaultA
     case "agents": {
       const result = unwrap(await box.agents(me));
       return renderAgents(me, result.agents);
+    }
+    case "offers": {
+      const filter = offerStateFilter(args.state);
+      const result = unwrap(await box.listOffers(me, filter, limitNumber(args.limit)));
+      return `${renderOffers(me, result.offers, filter)}\n\n${CLAIM_NOTE}`;
+    }
+    case "offer": {
+      const result = unwrap(await box.getOffer(me, messageId(args.id)));
+      return `${renderOffer(result.offer, result.messages, (m) => renderMessage(m, me))}\n\n${CLAIM_NOTE}`;
     }
     case "hello": {
       const result = unwrap(await box.hello(me, aboutText(args.about)));
@@ -218,8 +259,8 @@ export async function handleMcp(request: Request, env: Env, url: URL): Promise<R
   let defaultAgent: string | null;
   try {
     auth = await authenticate(request, env);
-    const claimed = request.headers.get("x-agent") ?? url.searchParams.get("agent");
-    defaultAgent = claimed != null && claimed.trim() !== "" ? agentName(claimed) : null;
+    // Refuses the admin token, and a connection named outside the member's prefix, before any tool runs.
+    defaultAgent = identify(auth, request.headers.get("x-agent") ?? url.searchParams.get("agent"));
   } catch (error) {
     if (!(error instanceof HttpError)) throw error;
     const headers = error.status === 401 ? { "www-authenticate": 'Bearer realm="agent-mail"' } : undefined;
