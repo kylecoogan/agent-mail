@@ -1,9 +1,9 @@
 import { authenticateAdmin, newToken, tokenHash } from "./auth";
-import { HttpError, mailbox, memberName, unwrap, type Env } from "./core";
+import { HttpError, mailbox, memberName, unwrap, when, type Env } from "./core";
 import type { MemberInfo } from "./mailbox";
-import { HUB_NAME, WHOLE_TEAM } from "./offers";
+import { MAILBOX_SENDER, WHOLE_TEAM } from "./offers";
 
-const RESERVED_NAMES = [WHOLE_TEAM, HUB_NAME];
+const RESERVED_NAMES = [WHOLE_TEAM, MAILBOX_SENDER];
 
 // Member management, for the admin token only. A member's token is shown once,
 // when it is issued or rotated; the mailbox keeps only its hash.
@@ -12,7 +12,15 @@ const TOKEN_NOTE = "Save it now: the mailbox keeps only a hash and cannot show i
 
 type Reply = { status: number; text: string; data: unknown };
 
-const when = (iso: string): string => iso.slice(0, 16).replace("T", " ") + " UTC";
+function memberInPath(segment: string): string {
+  let name: string;
+  try {
+    name = decodeURIComponent(segment);
+  } catch {
+    throw new HttpError(400, `Bad member name ${JSON.stringify(segment)} in the address: its % escapes are malformed.`);
+  }
+  return memberName(name);
+}
 
 function renderMembers(members: MemberInfo[]): string {
   if (members.length === 0) return "No members yet. Add one with: POST /v1/admin/members {\"name\": \"...\"}";
@@ -39,7 +47,7 @@ export async function handleAdmin(
   if (route === "POST /v1/admin/members") {
     const name = memberName((await readParams()).name);
     if (RESERVED_NAMES.includes(name)) {
-      throw new HttpError(400, `${name} is reserved: "${WHOLE_TEAM}" addresses every member, and ${HUB_NAME} signs the mailbox's own notices.`);
+      throw new HttpError(400, `${name} is reserved: "${WHOLE_TEAM}" addresses every member, and ${MAILBOX_SENDER} signs the mailbox's own notices.`);
     }
     const token = newToken();
     const result = unwrap(await box.addMember(name, await tokenHash(token)));
@@ -51,7 +59,7 @@ export async function handleAdmin(
   }
 
   if ((match = /^POST \/v1\/admin\/members\/([^/]+)\/rotate$/.exec(route))) {
-    const name = memberName(decodeURIComponent(match[1]));
+    const name = memberInPath(match[1]);
     const token = newToken();
     const result = unwrap(await box.rotateMember(name, await tokenHash(token)));
     return {
@@ -62,12 +70,12 @@ export async function handleAdmin(
   }
 
   if ((match = /^DELETE \/v1\/admin\/members\/([^/]+)$/.exec(route))) {
-    const name = memberName(decodeURIComponent(match[1]));
+    const name = memberInPath(match[1]);
     const result = unwrap(await box.removeMember(name));
     return {
       status: 200,
-      text: `Removed member ${name}; its token no longer works.`,
-      data: { removed: result.removed },
+      text: `Removed member ${name}; its token no longer works. Its mail and offers are kept as ${result.kept_as} until they are too old; whoever you add as ${name} next starts with none of them.`,
+      data: { removed: result.removed, kept_as: result.kept_as },
     };
   }
 

@@ -9,8 +9,9 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { before, test } from "node:test";
@@ -24,6 +25,8 @@ const ADMIN_TOKEN = process.env.MAILBOX_ADMIN_TOKEN ?? "local-dev-admin-token-01
 const OLD_SHARED_TOKEN = "local-dev-token-0123456789abcdef";
 const OLD_PINNED_TOKEN = "sam-pinned-token-0123456789";
 const CLI = fileURLToPath(new URL("../cli/agent-mail.sh", import.meta.url));
+
+const onWindows = process.platform === "win32";
 
 // Fresh names each run, so the tests can run again against the same storage.
 const run = Math.random().toString(36).slice(2, 8);
@@ -166,6 +169,17 @@ test("the admin lists, rotates and removes members, and old tokens stop working 
   assert.equal((await admin("POST", `/v1/admin/members/${dana.name}/rotate`)).status, 404);
   assert.equal((await admin("DELETE", `/v1/admin/members/${dana.name}`)).status, 404);
   assert.equal((await admin("GET", "/v1/admin/members", null, { token: "wrong-token-wrong-token" })).status, 401);
+  for (const [method, path] of [["DELETE", "%"], ["DELETE", "%zz"], ["POST", "%E0%A4/rotate"]]) {
+    const malformed = await admin(method, `/v1/admin/members/${path}`);
+    assert.equal(malformed.status, 400, `${method} ${path}: ${malformed.text}`);
+  }
+});
+
+test("mail sent to a name before its first member is added waits for them", async () => {
+  const early = `early${run}`;
+  const id = (await api(name("early-bird"), "POST", "/v1/messages", { to: `${early}.laptop`, body: "Welcome aboard." })).data.message.id;
+  const { token } = await addMember("early");
+  assert.deepEqual((await api(`${early}.laptop`, "GET", "/v1/inbox", null, { token })).data.messages.map((m) => m.id), [id]);
 });
 
 // Storage is only visible on a local `wrangler dev`, so this one test looks at its files directly:
@@ -186,7 +200,7 @@ function stateContains(needle) {
   return found;
 }
 
-test("member tokens are stored only as hashes and never logged", { skip: !localRun && "needs a local wrangler dev" }, async () => {
+test("member tokens are stored only as hashes, and are not in wrangler's local traces", { skip: !localRun && "needs a local wrangler dev" }, async () => {
   const kim = await addMember("kim");
   const rotated = (await admin("POST", `/v1/admin/members/${kim.name}/rotate`)).data.token;
   // Use both tokens, including a refused one, so any request logging would have seen them.
@@ -205,6 +219,75 @@ test("member tokens are stored only as hashes and never logged", { skip: !localR
   assert.ok(hashFiles.some((f) => f.includes("Mailbox")), "the hash is in the mailbox's storage, so the scan looks in the right place");
 });
 
+async function freePort() {
+  const server = createTcpServer();
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  const { port } = server.address();
+  await new Promise((closed) => server.close(closed));
+  return port;
+}
+
+// A mailbox of its own, so that all it prints can be read.
+test("the mailbox's log output never holds a token, whether it works, is refused or is malformed", { skip: !localRun && "needs a local wrangler dev", timeout: 180_000 }, async (t) => {
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), "agent-mail-log-"));
+  const adminToken = `made-up-admin-${run}`;
+  writeFileSync(join(dir, "vars"), `ADMIN_TOKEN=${adminToken}\n`);
+  const url = `http://127.0.0.1:${await freePort()}`;
+  const wrangler = spawn(
+    process.execPath,
+    [
+      ...[join(root, "node_modules", "wrangler", "bin", "wrangler.js"), "dev", "--ip", "127.0.0.1", "--port", new URL(url).port],
+      ...["--inspector-port", String(await freePort()), "--persist-to", join(dir, "state"), "--env-file", join(dir, "vars")],
+      "--show-interactive-dev-session=false",
+    ],
+    {
+      cwd: root,
+      detached: !onWindows,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, WRANGLER_SEND_METRICS: "false", WRANGLER_REGISTRY_PATH: join(dir, "registry"), WRANGLER_LOG_PATH: join(dir, "logs") },
+    },
+  );
+  let printed = "";
+  for (const stream of [wrangler.stdout, wrangler.stderr]) stream.setEncoding("utf8").on("data", (text) => (printed += text));
+  t.after(async () => {
+    const gone = new Promise((resolve) => wrangler.once("close", resolve));
+    if (wrangler.exitCode !== null) return;
+    if (onWindows) spawnSync("taskkill", ["/PID", String(wrangler.pid), "/T", "/F"]);
+    else process.kill(-wrangler.pid, "SIGKILL");
+    await gone;
+  });
+  await until(() => fetch(`${url}/healthz`).then((r) => r.ok, () => false), () => `the second mailbox; output:\n${printed}`);
+
+  const call = (method, path, token, body, agent) =>
+    fetch(url + path, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...(agent ? { "x-agent": agent } : {}) },
+      body,
+    });
+  const issued = async (path, body) => (await (await call("POST", path, adminToken, body)).json()).token;
+  const first = await issued("/v1/admin/members", '{"name":"lee"}');
+  const second = await issued("/v1/admin/members/lee/rotate");
+  assert.ok(first && second);
+  const statuses = [];
+  for (const [token, path, body, agent] of [
+    [second, "/v1/messages", '{"to":"lee.x","body":"hello"}'],
+    [second, "/v1/messages", "{not json"],
+    [second, "/v1/messages", '{"to":"lee.x","body":"hello"}', "sam"],
+    [second, "/mcp", '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'],
+    [first, "/v1/messages", '{"to":"lee.x","body":"hello"}'],
+    [first, "/mcp", '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'],
+    [`${adminToken}-wrong`, "/v1/admin/members", '{"name":"sam"}'],
+    [adminToken, "/v1/messages", '{"to":"lee.x","body":"hello"}'],
+  ]) statuses.push((await call("POST", path, token, body, agent)).status);
+  assert.deepEqual(statuses, [201, 400, 403, 200, 401, 401, 401, 403]);
+
+  // The clean-up's own line shows that what the Worker logs does arrive here.
+  assert.equal((await fetch(`${url}/cdn-cgi/local/scheduled`)).status, 200);
+  await until(() => /purge:/.test(printed), () => `the clean-up's log line; output:\n${printed}`, 30_000);
+  for (const token of [adminToken, first, second]) assert.ok(!printed.includes(token), `a token was printed:\n${printed}`);
+});
+
 test("public pages need no token", async () => {
   assert.equal((await api(null, "GET", "/healthz", null, { token: null })).text, "ok\n");
   const help = await api(null, "GET", "/", null, { token: null });
@@ -219,6 +302,27 @@ test("the API refuses a missing or wrong token and a bad name", async () => {
   assert.equal((await api(TEAM, "GET", "/v1/inbox", null, { token: null })).status, 401);
   assert.equal((await api(TEAM, "GET", "/v1/inbox", null, { token: "wrong-token-wrong-token" })).status, 401);
   assert.equal((await api("Bad Name!", "GET", "/v1/inbox")).status, 400);
+  // A suffix is never empty.
+  for (const odd of [`${TEAM}.`, `${TEAM}..x`, `${TEAM}.x.`]) {
+    assert.equal((await api(odd, "GET", "/v1/inbox")).status, 400, odd);
+    assert.equal((await api(TEAM, "POST", "/v1/messages", { to: odd, body: "hi" })).status, 400, `to ${odd}`);
+  }
+  assert.equal((await api(`${TEAM}.a.b`, "GET", "/v1/inbox")).status, 200);
+});
+
+test("the name in ?agent= is checked like the X-Agent header, and the header wins when they disagree", async () => {
+  const other = await addMember("query");
+  const inboxAs = (header, query) => api(header, "GET", `/v1/inbox?agent=${query}`);
+  const byQuery = await inboxAs(null, name("by-query"));
+  assert.deepEqual([byQuery.status, byQuery.data.agent], [200, name("by-query")]);
+  for (const outside of [other.name, `${other.name}.x`]) {
+    const refused = await inboxAs(null, outside);
+    assert.equal(refused.status, 403, outside);
+    assert.match(refused.data.error, /belongs to member/);
+    assert.equal((await inboxAs(outside, name("by-query"))).status, 403, "a good query does not excuse a bad header");
+    const own = await inboxAs(name("by-header"), outside);
+    assert.deepEqual([own.status, own.data.agent], [200, name("by-header")], "the query is ignored when there is a header");
+  }
 });
 
 test("send, inbox, ack, reply and thread over the JSON API", async () => {
@@ -427,6 +531,61 @@ test("the script's admin commands add, list, rotate and remove members", async (
   assert.match(noAdmin.err, /AGENT_MAIL_ADMIN_TOKEN/);
 });
 
+test("the script refuses a name or message id that would change the address it asks for", async () => {
+  const victim = await addMember("victim");
+  const env = { AGENT_MAIL_ADMIN_TOKEN: ADMIN_TOKEN };
+  for (const odd of [`${victim.name}?x`, `${victim.name}#x`, `x/../${victim.name}`, `${victim.name}%20`, ""]) {
+    for (const action of ["remove", "rotate"]) {
+      const r = cli("sh", name("cli"), ["admin", action, odd], { env });
+      assert.equal(r.code, 2, `${action} ${odd}: ${r.out}`);
+      assert.match(r.err, /member name/);
+    }
+  }
+  assert.equal((await api(victim.name, "GET", "/v1/agents", null, { token: victim.token })).status, 200, "the member and the token are untouched");
+  for (const [command, ...text] of [["thread"], ["offers"], ["reply", "hi"], ["done", "hi"], ["decline", "hi"]]) {
+    const r = cli("sh", name("cli"), [command, "m_x/../../agents?x", ...text]);
+    assert.equal(r.code, 2, `${command}: ${r.out}${r.err}`);
+    assert.match(r.err, /not a message id/);
+  }
+});
+
+// The wizard with stand-ins for npm and npx, so that nothing is installed, signed in to or deployed.
+test("the deploy wizard saves a member name only once the mailbox has accepted it", { skip: !localRun && "needs the local admin token", timeout: 120_000 }, async () => {
+  const wizard = fileURLToPath(new URL("../scripts/deploy-wizard.sh", import.meta.url));
+  const runWizard = (memberAnswers) => {
+    const home = mkdtempSync(join(tmpdir(), "agent-mail-wizard-"));
+    for (const [tool, script] of [["npm", "exit 0"], ["npx", 'case "$*" in *whoami*) echo "You are logged in" ;; *"secret put"*) cat >/dev/null ;; *) exit 1 ;; esac']]) {
+      writeFileSync(join(home, tool), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    }
+    writeFileSync(join(home, "admin.env"), `AGENT_MAIL_ADMIN_TOKEN='${ADMIN_TOKEN}'\n`);
+    const answers = [
+      ...["", "", ""], // start, build tools, signed in
+      ...["n", URL_BASE, ""], // no deploy; the address
+      ...["n", ""], // keep the saved admin token
+      ...memberAnswers,
+      ...["n", "", ""], // do not install the command; done
+    ];
+    const r = spawnSync("bash", [wizard], {
+      input: answers.join("\n") + "\n",
+      encoding: "utf8",
+      env: { PATH: home + delimiter + process.env.PATH, HOME: home, NO_PROXY: "127.0.0.1,localhost", AGENT_MAIL_ENV: join(home, "env") },
+    });
+    return { code: r.status, out: r.stdout + r.stderr, saved: readFileSync(join(home, "env"), "utf8") };
+  };
+
+  const refused = runWizard(["kyle?x", "n"]);
+  assert.equal(refused.code, 0, refused.out);
+  assert.match(refused.out, /kyle\?x is not a member name/);
+  assert.doesNotMatch(refused.saved, /AGENT_MAIL_(NAME|TOKEN)=/);
+
+  const member = `wiz${run}`;
+  const retried = runWizard(["team", "y", member]);
+  assert.equal(retried.code, 0, retried.out);
+  assert.match(retried.saved, new RegExp(`^AGENT_MAIL_NAME='${member}'$`, "m"));
+  assert.match(retried.saved, /^AGENT_MAIL_TOKEN='am_/m);
+  assert.match(retried.out, /the mailbox answered/);
+});
+
 test("the script reads its settings file when the environment is empty", async () => {
   const a = name("fileconf");
   const dir = mkdtempSync(join(tmpdir(), "agent-mail-conf-"));
@@ -599,6 +758,7 @@ test("offers: an offer to a member is visible to all of that member's agents, an
   const bad = [
     { ...BRIEF, to: orecv.name, provider: "gpt" },
     { ...BRIEF, to: orecv.name, model: "opus" },
+    { ...BRIEF, to: orecv.name, provider: "Codex", model: "fable" },
     { ...BRIEF, to: orecv.name, size: "huge" },
     { ...BRIEF, to: orecv.name, brief: "" },
     { ...BRIEF, to: orecv.name, link: "https://example.com/acme/web/issues/1" },
@@ -612,6 +772,52 @@ test("offers: an offer to a member is visible to all of that member's agents, an
     assert.equal(refused.status, 400, `${JSON.stringify(body)} -> ${refused.text}`);
   }
   assert.equal((await osend.as("coord", "POST", "/v1/offers", { ...BRIEF, to: `nobody${run}` })).status, 404, "not a member");
+});
+
+test("offers: a new offer appears once in the inbox of each of the member's agents, whichever agent reads it first", async () => {
+  const { isend, irecv, imate } = await offerTeam("isend", "irecv", "imate");
+  const offerTo = async (to) => (await isend.as("coord", "POST", "/v1/offers", { to, ...BRIEF })).data.offer.id;
+  const hook = (m, suffix) => cli("sh", suffix ? `${m.name}.${suffix}` : m.name, ["inbox", "--quiet"], { env: { AGENT_MAIL_TOKEN: m.token } });
+  const inbox = async (m, suffix, query = "") => (await m.as(suffix, "GET", `/v1/inbox${query}`)).data;
+
+  // The per-prompt hook shows it to a suffixed agent, once, and leaves it unread for the member's others.
+  const id = await offerTo(irecv.name);
+  assert.equal((await irecv.as("laptop", "POST", "/v1/hello", {})).data.agent.unread, 1, "it counts as unread");
+  const shown = hook(irecv, "laptop");
+  assert.equal(shown.code, 0, shown.err);
+  assert.match(shown.out, new RegExp(`1 unread message for ${irecv.name}\\.laptop[^]*\\[${id}\\]`));
+  assert.equal(hook(irecv, "laptop").out, "", "shown once");
+  assert.match(hook(irecv, null).out, new RegExp(`\\[${id}\\]`), "still new for the member's own name");
+  assert.equal(hook(irecv, null).out, "");
+  assert.match(hook(irecv, "first-used-later").out, new RegExp(`\\[${id}\\]`), "and for an agent name used only after the offer was made");
+  assert.deepEqual((await inbox(irecv, "laptop", "?include_read=1")).messages.map((m) => [m.id, m.read]), [[id, true]], "its history has it");
+  const listed = (await isend.as("coord", "GET", "/v1/agents")).data.agents.find((a) => a.name === `${irecv.name}.laptop`);
+  assert.equal(listed.unread, 0);
+
+  // Only for the member it was made to, and never for the sender's own agents.
+  for (const [m, suffix] of [[imate, "x"], [isend, "coord"], [isend, "other"], [isend, null]]) {
+    assert.deepEqual((await inbox(m, suffix)).messages, [], `${m.name}.${suffix}`);
+  }
+
+  // A team offer reaches every other member's agents, and pages with the rest of their mail.
+  const team = await offerTo("team");
+  await isend.as("coord", "POST", "/v1/messages", { to: `${irecv.name}.laptop`, body: "Also, a note." });
+  const page = await inbox(irecv, "laptop", "?limit=1");
+  assert.deepEqual([page.messages.map((m) => m.id), page.unread_left], [[team], 1]);
+  assert.equal((await inbox(irecv, "laptop")).messages.length, 2);
+  assert.deepEqual((await inbox(imate, "x", "?ack=1")).messages.map((m) => m.id), [team]);
+  assert.deepEqual((await inbox(imate, "x")).messages, []);
+  assert.deepEqual((await inbox(isend, "other")).messages, []);
+
+  // Once claimed it is no longer new work, so nobody is shown it any more; an agent that saw it keeps it in its history.
+  assert.equal((await imate.as("y", "POST", `/v1/offers/${team}/claim`)).status, 200);
+  for (const [m, suffix] of [[irecv, null], [irecv, "fresh"], [imate, "z"], [imate, "y"]]) {
+    assert.ok(!(await inbox(m, suffix)).messages.some((x) => x.id === team), `claimed: ${m.name}.${suffix}`);
+  }
+  assert.ok((await inbox(imate, "x", "?include_read=1")).messages.some((x) => x.id === team));
+  // The same after it ends.
+  assert.equal((await irecv.as("laptop", "POST", `/v1/offers/${id}/decline`, { body: "No." })).status, 200);
+  assert.deepEqual((await inbox(irecv, "another")).messages, [], "declined");
 });
 
 test("offers: two simultaneous claims, exactly one succeeds, for a member offer and a team offer", async () => {
@@ -704,6 +910,44 @@ test("offers: the result comes back on the offer's thread; done and declined tra
   assert.equal(giveUp.data.offer.state, "declined");
 });
 
+test("offers: a member passing on a team offer again for the same reason does not tell the sender again", async () => {
+  const { psend, prefuse, pother } = await offerTeam("psend", "prefuse", "pother");
+  const id = (await psend.as("coord", "POST", "/v1/offers", { to: "team", ...BRIEF })).data.offer.id;
+  const pass = (m, suffix, body) => m.as(suffix, "POST", `/v1/offers/${id}/decline`, { body });
+  const first = await pass(prefuse, "laptop", "Not taking handoffs.");
+  const again = await pass(prefuse, "cloud", "Not taking handoffs.");
+  assert.equal(again.status, 200, again.text);
+  assert.deepEqual([again.data.offer.state, again.data.state_changed], ["offered", false]);
+  assert.equal(again.data.message.id, first.data.message.id, "it names the note already there");
+  await pass(prefuse, "laptop", "That repo is not on my list.");
+  await pass(pother, "x", "Not taking handoffs.");
+  const told = (await psend.as("coord", "GET", "/v1/inbox")).data.messages.map((m) => [m.from, m.body]);
+  assert.deepEqual(told, [
+    [`${prefuse.name}.laptop`, "Not taking handoffs."],
+    [`${prefuse.name}.laptop`, "That repo is not on my list."],
+    [`${pother.name}.x`, "Not taking handoffs."],
+  ]);
+});
+
+test("offers: only a message from the claimer's member refreshes a claim", async () => {
+  const { usend, uclaim, umate } = await offerTeam("usend", "uclaim", "umate");
+  const id = (await usend.as("coord", "POST", "/v1/offers", { to: "team", ...BRIEF })).data.offer.id;
+  const staleAt = async () => ms((await usend.as("coord", "GET", `/v1/offers/${id}`)).data.offer.claim_stale_at);
+  const say = async (m, suffix) => {
+    await sleep(50);
+    const said = await m.as(suffix, "POST", `/v1/messages/${id}/reply`, { body: "Any news?" });
+    assert.equal(said.status, 201, said.text);
+  };
+  assert.equal((await uclaim.as("worker", "POST", `/v1/offers/${id}/claim`)).status, 200);
+  const claimed = await staleAt();
+  await say(usend, "coord");
+  assert.equal(await staleAt(), claimed, "the sender's message");
+  await say(umate, "x");
+  assert.equal(await staleAt(), claimed, "another member's message");
+  await say(uclaim, "other");
+  assert.ok((await staleAt()) >= claimed + 100, "any agent of the claiming member");
+});
+
 test("offers: MCP lists and reads offers but has no claim tool; HTTP claim works", async () => {
   const { msend, mrecv } = await offerTeam("msend", "mrecv");
   const id = (await msend.as("coord", "POST", "/v1/offers", { to: mrecv.name, ...BRIEF })).data.offer.id;
@@ -732,6 +976,91 @@ test("offers: MCP lists and reads offers but has no claim tool; HTTP claim works
   await client.close();
 });
 
+// With short timers its team offer comes back as new mail for everyone, so this runs after the tests that count mail.
+test("a removed member's mail, threads and offers stay hidden from whoever is added under that name; rotating keeps everything", async () => {
+  const { qsend, qmate, qold } = await offerTeam("qsend", "qmate", "qold");
+  const send = async (from, suffix, to, body) => (await from.as(suffix, "POST", "/v1/messages", { to, body })).data.message.id;
+  const offerTo = async (to) => (await qsend.as("coord", "POST", "/v1/offers", { to, ...BRIEF })).data.offer.id;
+  const stateOf = async (id) => (await qsend.as("coord", "GET", `/v1/offers/${id}`)).data.offer;
+
+  await qold.as("laptop", "POST", "/v1/hello", { about: `the old holder's laptop ${run}` });
+  const shared = await send(qsend, "coord", [`${qold.name}.laptop`, qold.name, `${qmate.name}.x`], "For the three of you.");
+  const answer = (await qold.as("laptop", "POST", `/v1/messages/${shared}/reply`, { body: "From the old holder." })).data.message.id;
+  const open = await offerTo(qold.name);
+  const claimed = await offerTo(qold.name);
+  const teamClaimed = await offerTo("team");
+  for (const id of [claimed, teamClaimed]) assert.equal((await qold.as("laptop", "POST", `/v1/offers/${id}/claim`)).status, 200);
+  const sent = (await qold.as("laptop", "POST", "/v1/offers", { to: qmate.name, ...BRIEF })).data.offer.id;
+  const staleAt = (await stateOf(teamClaimed)).claim_stale_at;
+
+  // A new token keeps everything.
+  const rotated = (await admin("POST", `/v1/admin/members/${qold.name}/rotate`)).data.token;
+  const asRotated = (suffix, path) => api(`${qold.name}.${suffix}`, "GET", path, null, { token: rotated });
+  assert.ok((await asRotated("laptop", "/v1/inbox?include_read=1")).data.messages.some((m) => m.id === shared));
+  assert.equal((await asRotated("laptop", `/v1/offers/${claimed}`)).data.offer.claimed_by, `${qold.name}.laptop`);
+
+  const before = (await qmate.as("x", "GET", "/v1/alerts")).data.cursor;
+  assert.equal((await admin("DELETE", `/v1/admin/members/${qold.name}`)).status, 200);
+  // Sent to the name after the removal, so still meant for the old holder.
+  const gap = await send(qsend, "coord", `${qold.name}.laptop`, "Are you still there?");
+  const added = await admin("POST", "/v1/admin/members", { name: qold.name });
+  assert.equal(added.status, 201, added.text);
+  const qnew = (suffix, method, path, body) => api(suffix ? `${qold.name}.${suffix}` : qold.name, method, path, body, { token: added.data.token });
+
+  for (const suffix of [null, "laptop", "cloud"]) {
+    const who = suffix ?? "the member name";
+    assert.deepEqual((await qnew(suffix, "GET", "/v1/inbox?include_read=1")).data.messages, [], `inbox of ${who}`);
+    for (const id of [shared, answer, gap, open, claimed, sent]) {
+      assert.equal((await qnew(suffix, "GET", `/v1/threads/${id}`)).status, 404, `thread for ${who}`);
+      assert.equal((await qnew(suffix, "POST", `/v1/messages/${id}/reply`, { body: "Mine?" })).status, 404, `reply for ${who}`);
+    }
+    for (const id of [open, claimed, sent]) {
+      assert.equal((await qnew(suffix, "GET", `/v1/offers/${id}`)).status, 404, `offer for ${who}`);
+      for (const action of ["claim", "done", "decline"]) {
+        assert.equal((await qnew(suffix, "POST", `/v1/offers/${id}/${action}`, { body: "x" })).status, 404, `${action} for ${who}`);
+      }
+    }
+    const listed = (await qnew(suffix, "GET", "/v1/offers?state=all&limit=100")).data.offers.map((o) => o.id);
+    for (const id of [open, claimed, sent]) assert.ok(!listed.includes(id));
+  }
+  assert.deepEqual((await qnew(null, "GET", "/v1/alerts?after=0&limit=100")).data.alerts, [], "no alerts about the old holder's mail");
+  const laptop = (await qnew("laptop", "POST", "/v1/hello", {})).data.agent;
+  assert.deepEqual([laptop.about, laptop.unread], ["", 0], "a fresh start for the agent names too");
+  const agents = (await qmate.as("x", "GET", "/v1/agents")).data.agents;
+  assert.ok(!agents.some((a) => a.about === `the old holder's laptop ${run}`), "the old holder's agents are no longer listed");
+
+  // The whole team can see a team offer, but the old holder's claim on it is not the new holder's.
+  assert.equal((await qnew("laptop", "GET", `/v1/offers/${teamClaimed}`)).status, 200);
+  await sleep(50);
+  assert.equal((await qnew("laptop", "POST", `/v1/messages/${teamClaimed}/reply`, { body: "Still on it." })).status, 201);
+  for (const action of ["done", "decline"]) {
+    assert.equal((await qnew("laptop", "POST", `/v1/offers/${teamClaimed}/${action}`, { body: "x" })).status, 409, action);
+  }
+
+  // Nothing changed for the others: the offers run on with their own timers, and shared threads are whole.
+  const after = await stateOf(teamClaimed);
+  assert.deepEqual([after.state, after.claim_stale_at], ["claimed", staleAt], "not refreshed by the new holder");
+  assert.equal((await stateOf(open)).state, "offered");
+  const thread = (await qmate.as("x", "GET", `/v1/threads/${shared}`)).data.messages;
+  assert.deepEqual(thread.map((m) => m.body), ["For the three of you.", "From the old holder."]);
+  // An answer to the old holder does not reach the new one.
+  await qmate.as("x", "POST", `/v1/messages/${answer}/reply`, { body: "Thanks, about that secret plan." });
+  assert.deepEqual((await qnew("laptop", "GET", "/v1/inbox?include_read=1")).data.messages, []);
+  assert.deepEqual((await qnew(null, "GET", `/v1/alerts?after=${before}`)).data.alerts, []);
+
+  // Mail from now on is the new holder's.
+  const fresh = await send(qsend, "coord", `${qold.name}.laptop`, "Welcome.");
+  assert.deepEqual((await qnew("laptop", "GET", "/v1/inbox")).data.messages.map((m) => m.id), [fresh]);
+  const freshOffer = await offerTo(qold.name);
+  assert.equal((await qnew("laptop", "POST", `/v1/offers/${freshOffer}/claim`)).status, 200);
+
+  // The same again: each holder of a name is kept apart.
+  assert.equal((await admin("DELETE", `/v1/admin/members/${qold.name}`)).status, 200);
+  const third = (await admin("POST", "/v1/admin/members", { name: qold.name })).data.token;
+  assert.deepEqual((await api(`${qold.name}.laptop`, "GET", "/v1/inbox?include_read=1", null, { token: third })).data.messages, []);
+  assert.equal((await api(`${qold.name}.laptop`, "GET", `/v1/offers/${freshOffer}`, null, { token: third })).status, 404);
+});
+
 // ---------- watch ----------
 // `agent-mail watch` runs against the real mailbox through a small recording proxy, so the tests see every
 // request it makes. The notifier is a stub script that records what it is given; the wake URL is a local server.
@@ -757,20 +1086,21 @@ async function until(check, what, timeoutMs = 120_000) {
 }
 
 // Everything one person's machine has: a settings folder, a stub notifier, a wake endpoint, and a proxy to the mailbox.
-async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, notifierEnd = "exit 0" } = {}) {
+async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, notifierEnd = "exit 0", down = false, polls = 1 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agent-mail-watch-"));
   const notified = join(dir, "notified").replaceAll("\\", "/");
   const notifier = join(dir, "notifier.sh").replaceAll("\\", "/");
   writeFileSync(notifier, `#!/bin/sh\n{ cat; printf '\\036'; } >>'${notified}'\n${notifierEnd}\n`, { mode: 0o755 });
 
-  const w = { dir, wakes: [], requests: [], wakeStatus: 204, mailboxDown: false, output: "", child: null };
+  const w = { dir, wakes: [], requests: [], wakeStatus: 204, mailboxDown: down, downText: "<h1>Bad gateway</h1>", hang: false, output: "", child: null };
   const wake = await listen((request, response) => {
     w.wakes.push(request);
     response.writeHead(w.wakeStatus).end();
   });
   const proxy = await listen(async (request, response) => {
     w.requests.push({ ...request, down: w.mailboxDown });
-    if (w.mailboxDown) return response.writeHead(502, { "content-type": "text/html" }).end("<h1>Bad gateway</h1>");
+    if (w.hang) return;
+    if (w.mailboxDown) return response.writeHead(502, { "content-type": "text/html" }).end(w.downText);
     const { host, connection, "content-length": _, ...headers } = request.headers;
     const answer = await fetch(URL_BASE + request.url, { method: request.method, headers, body: request.body || undefined });
     response.writeHead(answer.status, Object.fromEntries([...answer.headers].filter(([k]) => !/^(content-length|content-encoding|transfer-encoding|connection)$/.test(k))));
@@ -803,12 +1133,12 @@ async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, n
     });
     for (const stream of [w.child.stdout, w.child.stderr]) stream.setEncoding("utf8").on("data", (text) => (w.output += text));
   };
-  w.stop = async () => {
+  w.stop = async (signal = "TERM") => {
     if (!w.child || w.child.exitCode !== null || w.child.signalCode !== null) return;
     const gone = new Promise((resolve) => w.child.once("exit", resolve));
     const pid = /^pid:(\d+)$/m.exec(w.output)?.[1];
     // As Ctrl-C or a service manager would. Killing it outright on Windows can leave a stuck copy behind.
-    if (pid) spawnSync("sh", ["-c", `kill -TERM ${pid}`]);
+    if (pid) spawnSync("sh", ["-c", `kill -${signal} ${pid}`]);
     const stopped = await Promise.race([gone.then(() => true), new Promise((r) => setTimeout(r, 60_000, false))]);
     if (!stopped) w.child.kill("SIGKILL");
     assert.ok(stopped, "watch stops when asked to");
@@ -827,7 +1157,7 @@ async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, n
     proxy.server.close();
   });
   w.start();
-  await w.polls(1);
+  if (polls > 0) await w.polls(polls);
   return w;
 }
 
@@ -984,6 +1314,77 @@ test("watch: hostile mail text reaches every notifier as plain text and runs not
     assert.ok(!w.wakes[0].body.includes("pwn"), "the wake call carries no mail text");
   }
 });
+test("watch: what arrives between the start and the first check that works is announced, and the settings folder is made when missing", { timeout: 300_000 }, async (t) => {
+  const { nsend, nrecv } = await offerTeam("nsend", "nrecv");
+  const offer = async (brief) => (await nsend.as("x", "POST", "/v1/offers", { to: nrecv.name, ...BRIEF, brief })).data.offer.id;
+  await offer("From before the start");
+  await sleep(3_000);
+  // No settings file and no folder for it: everything comes from the environment.
+  const w = await watcher(t, nrecv, { shell: "dash", down: true, env: { AGENT_MAIL_ENV: "" } });
+  const ids = [await offer("First"), await offer("Second")];
+  await w.polls(2);
+  assert.deepEqual(w.notes(), []);
+  w.mailboxDown = false;
+  await until(() => w.notes().length > 0, () => `the notification; output:\n${w.output}`);
+  await w.polls(2);
+  assert.equal(w.notes().length, 1, w.notes().join("\n"));
+  assert.match(w.notes()[0], /^2 offers\n/);
+  assert.doesNotMatch(w.output, /From before the start/);
+  for (const id of ids) assert.ok(w.output.includes(`[${id}]`));
+
+  assert.doesNotMatch(w.output, /cannot write/);
+  await w.stop();
+  const missed = await offer("While stopped");
+  w.start();
+  await until(() => w.output.includes(`[${missed}]`), () => `the offer made while it was stopped; output:\n${w.output}`);
+});
+
+test("watch: more than 20 new items are announced 20 at a time, each once", { timeout: 300_000 }, async (t) => {
+  const { lsend, lrecv } = await offerTeam("lsend", "lrecv");
+  const w = await watcher(t, lrecv);
+  w.mailboxDown = true;
+  // A check already under way may still get through, so let it end first.
+  await w.polls(1);
+  const ids = [];
+  for (let i = 1; i <= 25; i++) ids.push((await lsend.as("x", "POST", "/v1/offers", { to: lrecv.name, ...BRIEF, brief: `Task ${i}` })).data.offer.id);
+  w.mailboxDown = false;
+  await until(() => w.wakes.length > 1 && w.notes().length > 1, () => `both notifications; output:\n${w.output}`);
+  await w.polls(2);
+  assert.deepEqual(w.wakes.map((r) => JSON.parse(r.body).ids), [ids.slice(0, 20), ids.slice(20)]);
+  assert.equal(w.notes().length, 2);
+  for (const id of ids) assert.equal(w.output.split(`[${id}]`).length, 2, "the terminal lists every one once");
+});
+
+test("watch: it stops at once when told to, also in the middle of a check, and leaves no temporary files", { timeout: 300_000 }, async (t) => {
+  const { qsend } = await offerTeam("qsend");
+  for (const [shell, signal] of [["sh", "TERM"], ["dash", "HUP"]]) {
+    const TMPDIR = posix(mkdtempSync(join(tmpdir(), "agent-mail-tmp-")));
+    const w = await watcher(t, qsend, { shell, down: true, env: { TMPDIR, AGENT_MAIL_WATCH_SECONDS: "25" }, polls: 0 });
+    const stopping = async () => {
+      const from = Date.now();
+      await w.stop(signal);
+      assert.ok(Date.now() - from < 10_000, `${signal} took ${Date.now() - from} ms`);
+      assert.deepEqual(readdirSync(TMPDIR), [], `no temporary files after ${signal}`);
+    };
+    await until(() => /check failed/.test(w.output), "the first check");
+    await stopping();
+    w.hang = true;
+    const asked = w.requests.length;
+    w.start();
+    await until(() => w.requests.length > asked, "a check that gets no answer");
+    await stopping();
+  }
+});
+
+test("watch: the mailbox's words in an error are shown as they are, under dash too", { timeout: 300_000 }, async (t) => {
+  const { esend } = await offerTeam("esend");
+  const w = await watcher(t, esend, { shell: "dash", polls: 0, down: true });
+  w.downText = "bad \\tgateway \\0101 \\c gone";
+  await until(() => /bad/.test(w.output), () => `the error; output:\n${w.output}`, 20_000);
+  await w.polls(1);
+  assert.ok(w.output.includes(w.downText), w.output);
+});
+
 // ---------- offer timers ----------
 // The deployed timers are 24 h (unclaimed) and 4 h (claim with no update). `npm run dev` keeps them, and
 // the first test below checks them. `npm run dev:short-timers` shortens them so the tests after it can
@@ -1022,7 +1423,7 @@ const SHORT_TIMERS = "needs the mailbox started with npm run dev:short-timers";
 const WITHIN = 60_000;
 
 test("offers: an unclaimed offer expires within a minute of its deadline, and the sender is told", { timeout: 180_000 }, async (t) => {
-  const { tsend, offer, unclaimedMs } = await timerProbe();
+  const { tsend, trecv, offer, unclaimedMs } = await timerProbe();
   if (unclaimedMs >= HOUR) return t.skip(SHORT_TIMERS);
   const deadline = ms(offer.expires_at);
   const notice = await waitForNotice(tsend, "coord", offer.id, /expired/i, deadline + WITHIN + 5000);
@@ -1033,6 +1434,33 @@ test("offers: an unclaimed offer expires within a minute of its deadline, and th
   const seen = (await tsend.as("coord", "GET", `/v1/offers/${offer.id}`)).data.offer;
   assert.equal(seen.state, "expired");
   assert.equal(seen.expires_at, null);
+  assert.match(notice.body, /Nobody claimed this offer/);
+
+  // Answering the mailbox's notice reaches the people in the offer, not the mailbox.
+  const answer = await tsend.as("coord", "POST", `/v1/messages/${notice.id}/reply`, { body: "Still needed; I will offer it again." });
+  assert.deepEqual(answer.data.message.to, [trecv.name]);
+});
+
+test("offers: a claimer's message after the deadline does not revive the claim, however late the timer runs", { timeout: 180_000 }, async (t) => {
+  const { unclaimedMs } = await timerProbe();
+  if (unclaimedMs >= HOUR) return t.skip(SHORT_TIMERS);
+  const { lasend, larecv } = await offerTeam("lasend", "larecv");
+  // Each message aims at the moment its claim goes stale, around when the timer runs.
+  const results = await Promise.all(
+    Array.from({ length: 120 }, async (_, i) => {
+      const id = (await lasend.as("coord", "POST", "/v1/offers", { to: larecv.name, ...BRIEF })).data.offer.id;
+      const claim = (await larecv.as("w", "POST", `/v1/offers/${id}/claim`)).data.offer;
+      const deadline = ms(claim.claim_stale_at);
+      await sleep(deadline - Date.now() - 20 + (i % 24));
+      const said = (await larecv.as("w", "POST", `/v1/messages/${id}/reply`, { body: "Still on it." })).data.message;
+      const after = (await lasend.as("coord", "GET", `/v1/offers/${id}`)).data.offer;
+      return { lateMs: ms(said.sent_at) - deadline, state: after.state };
+    }),
+  );
+  const late = results.filter((r) => r.lateMs >= 0);
+  t.diagnostic(`${late.length} of ${results.length} messages came after the deadline: ${late.map((r) => r.lateMs).join(", ")} ms`);
+  assert.ok(late.length > 0, "some messages came after their deadline");
+  assert.deepEqual(late.filter((r) => r.state === "claimed"), [], "none of them kept the claim");
 });
 
 test("offers: a claim with no update returns to offered within a minute; the first claimer is told; their late result is kept but changes nothing", { timeout: 240_000 }, async (t) => {
@@ -1059,6 +1487,10 @@ test("offers: a claim with no update returns to offered within a minute; the fir
   assert.equal(back.claimed_by, null);
   assert.deepEqual(back.earlier_claimers, [sfirst.name]);
   assert.ok(back.expires_at, "it can expire again if nobody claims it");
+  const answer = await ssend.as("coord", "POST", `/v1/messages/${notice.id}/reply`, { body: "Are you still on this?" });
+  assert.deepEqual(answer.data.message.to, [`${sfirst.name}.w`], "answering the notice reaches whose claim it was");
+  const dropped = (await ssend.as("coord", "POST", "/v1/offers", { to: sfirst.name, ...BRIEF })).data.offer.id;
+  assert.equal((await sfirst.as("w", "POST", `/v1/offers/${dropped}/claim`)).status, 200);
 
   // Someone else claims it; the first claimer's late result is kept on the thread but changes nothing.
   assert.equal((await ssecond.as("w", "POST", `/v1/offers/${id}/claim`)).status, 200);
@@ -1069,10 +1501,19 @@ test("offers: a claim with no update returns to offered within a minute; the fir
   assert.equal(after.data.offer.state, "claimed");
   assert.equal(after.data.offer.claimed_by, `${ssecond.name}.w`);
   assert.ok(after.data.messages.some((m) => m.body === "Finished anyway: PR #44." && m.thread === id), "kept on the thread");
+
+  // An offer that expires after a claim on it went stale is not reported as never claimed.
+  const expiry = await waitForNotice(ssend, "coord", dropped, /expired/i, Date.now() + 2 * WITHIN);
+  assert.ok(expiry, "the second offer expired");
+  assert.doesNotMatch(expiry.body, /nobody claimed/i);
+  assert.match(expiry.body, new RegExp(`claim by ${sfirst.name} went stale`));
+  const text = (await ssend.as("coord", "GET", `/v1/offers/${dropped}?format=text`)).text;
+  assert.doesNotMatch(text.split("\n")[0], /unclaimed/);
 });
 
 test("retention: mail and task threads are kept 180 days, and the daily clean-up keeps recent ones", async (t) => {
   const help = await api(null, "GET", "/", null, { token: null });
+  if (!/kept for 180 days/.test(help.text) && localRun) return t.skip("the mailbox runs with a short test retention");
   assert.match(help.text, /kept for 180 days/);
   if (!localRun) return t.skip("triggering the daily clean-up needs a local wrangler dev");
   const { rsend, rrecv } = await offerTeam("rsend", "rrecv");
@@ -1082,6 +1523,34 @@ test("retention: mail and task threads are kept 180 days, and the daily clean-up
   const after = await rrecv.as("x", "GET", `/v1/offers/${offer.id}`);
   assert.equal(after.status, 200, "a new offer and its thread survive the clean-up");
   assert.equal(after.data.messages[0].id, offer.id);
+});
+
+test("retention: the daily clean-up deletes what is older than RETENTION_DAYS and nothing newer", { timeout: 120_000 }, async (t) => {
+  // dev:short-timers sets RETENTION_DAYS to seconds' worth, so the same setting and code as the 180 days run here.
+  const days = Number(/kept for ([\d.]+) days/.exec((await api(null, "GET", "/", null, { token: null })).text)[1]);
+  if (days > 1 || !localRun) return t.skip(SHORT_TIMERS);
+  const keptMs = days * 24 * HOUR;
+  const { rasend, rarecv } = await offerTeam("rasend", "rarecv");
+  const make = async (body) => {
+    const note = (await rasend.as("coord", "POST", "/v1/messages", { to: `${rarecv.name}.x`, body })).data.message;
+    const offer = (await rasend.as("coord", "POST", "/v1/offers", { to: rarecv.name, ...BRIEF })).data.offer;
+    return { note: note.id, offer: offer.id, madeAt: ms(note.sent_at), doneAt: ms(offer.offered_at) };
+  };
+  const old = await make("old");
+  await sleep(old.madeAt + keptMs * 0.7 - Date.now());
+  const recent = await make("recent");
+  const exists = async ({ note, offer }) => [
+    (await rarecv.as("x", "GET", `/v1/threads/${note}`)).status,
+    (await rarecv.as("x", "GET", `/v1/offers/${offer}`)).status,
+  ];
+  const cleanUp = async () => assert.equal((await fetch(`${URL_BASE}/cdn-cgi/local/scheduled`)).status, 200);
+  await cleanUp();
+  assert.ok(Date.now() < old.madeAt + keptMs, "the first clean-up ran while both were young enough");
+  assert.deepEqual(await exists(old), [200, 200], "not yet old enough");
+  await sleep(old.doneAt + keptMs + 200 - Date.now());
+  await cleanUp();
+  assert.deepEqual(await exists(old), [404, 404], "older than the retention period");
+  assert.deepEqual(await exists(recent), [200, 200], "younger");
 });
 
 test("offers: the script offers, lists, finishes and declines", async () => {
@@ -1228,11 +1697,11 @@ test("claim rule: an allowed offer is claimed only when the member's Pacer says 
 test("claim rule: with no local Pacer report, the member's own team numbers decide", async () => {
   const { fsend, frecv } = await offerTeam("fsend", "frecv");
   const claim = (member, offer) => offerAndClaim(fsend, frecv, { own: NO_REPORT, member, offer });
-  const [yes, fable, no, unknown] = await Promise.all([
+  const [yes, fable, no, ...failed] = await Promise.all([
     claim(HANDOFF_YES, { provider: "Codex" }),
     claim(HANDOFF_YES, { model: "fable" }),
     claim(HANDOFF_NO),
-    claim({ out: "", exit: 5 }),
+    ...[3, 7, 4, 5, 6, 8, 2].map((exit) => claim({ out: "", exit })),
   ]);
   const base = "[plan][--json][--mode][autonomous][--locked][--provider]";
   assert.equal(yes.result.code, CLAIMED, yes.result.err);
@@ -1240,8 +1709,77 @@ test("claim rule: with no local Pacer report, the member's own team numbers deci
   assert.deepEqual(yes.pacerCalls, [`${base}[Codex]`, `${base}[Codex][--member][${frecv.name}]`]);
   assert.deepEqual(fable.pacerCalls, [`${base}[Claude][--model][fable]`, `${base}[Claude][--model][fable][--member][${frecv.name}]`]);
   assert.equal(no.state, "declined");
-  assert.equal(unknown.state, "declined");
-  assert.match(unknown.last, /exit code 5/);
+  // Pacer's exit codes for `--member`, in words the sender can use.
+  const reasons = [/or from the team/, /or from the team/, /not set up.*or was refused/, /does not list/, /could not be reached/, /token could not be read/, /exit code 2/];
+  failed.forEach((r, i) => {
+    assert.equal(r.state, "declined");
+    assert.match(r.last, /Pacer has no usable report for Claude on this machine/);
+    assert.match(r.last, reasons[i]);
+  });
+});
+
+test("claim rule: the settings file can name the rule, like every other setting", async () => {
+  const { ssend, srecv } = await offerTeam("ssend", "srecv");
+  const setup = claimSetup(ssend);
+  writeFileSync(`${setup.dir}/env`, `AGENT_MAIL_CLAIM_RULE='${setup.dir}/claim-rule.json'\n`);
+  const id = (await ssend.as("coord", "POST", "/v1/offers", { to: srecv.name, ...BRIEF })).data.offer.id;
+  const result = await cliAsync(`${srecv.name}.laptop`, srecv.token, ["claim", id], { env: { AGENT_MAIL_ENV: `${setup.dir}/env` } });
+  assert.equal(result.code, CLAIMED, result.out + result.err);
+});
+
+test("claim rule: on Windows a pacer.cmd works, by path and where Pacer installs it", { skip: !onWindows && "Windows only" }, async () => {
+  const { wsend, wrecv } = await offerTeam("wsend", "wrecv");
+  const command = (handoff, exit = 0) => {
+    const home = mkdtempSync(join(tmpdir(), "agent-mail-pacer cmd-"));
+    const bin = join(home, ".local", "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "pacer.cmd"),
+      ["@echo off", '>>"%~dp0calls" echo %*', `echo {"version":1,"action":"proceed","handoff":${handoff}}`, `exit /b ${exit}`, ""].join("\r\n"),
+    );
+    return { home, path: join(bin, "pacer.cmd"), calls: () => readFileSync(join(bin, "calls"), "utf8").trim().split(/\r?\n/) };
+  };
+  // This PC may have a real pacer on its PATH, which comes first.
+  const PATH = process.env.PATH.split(delimiter).filter((dir) => !["pacer", "pacer.cmd", "pacer.exe"].some((f) => existsSync(join(dir, f)))).join(delimiter);
+  const [yes, no, noReport, usual] = [command(true), command(false), command(false, 3), command(true)];
+  const claim = (pacer, env = {}) => offerAndClaim(wsend, wrecv, { rule: { pacer }, env });
+  const results = await Promise.all([claim(yes.path), claim(posix(no.path)), claim(noReport.path), claim("", { HOME: usual.home, PATH })]);
+  assert.deepEqual(results.map((r) => r.state), ["claimed", "declined", "declined", "claimed"], JSON.stringify(results.map((r) => r.result)));
+  const asked = "plan --json --mode autonomous --locked --provider Claude";
+  assert.deepEqual(yes.calls(), [asked]);
+  assert.deepEqual(usual.calls(), [asked]);
+  assert.deepEqual(noReport.calls(), [asked, `${asked} --member ${wrecv.name}`]);
+  assert.match(results[1].last, /Pacer says no/);
+  assert.match(results[2].last, /no usable report/);
+});
+
+test("claim rule: a pacer or claim check that takes too long means no claim, and nothing of it keeps running", { timeout: 120_000 }, async () => {
+  const { dsend, drecv } = await offerTeam("dsend", "drecv");
+  const dir = posix(mkdtempSync(join(tmpdir(), "agent-mail-slow-")));
+  // Each of these leaves a "late" file if it, or something it started, outlives the limit.
+  const late = (n) => `sleep 12; : >'${dir}/late-${n}'`;
+  const slow = `${dir}/slow.cjs`;
+  writeFileSync(slow, `const write = (what) => require("fs").writeFileSync("${dir}/" + what + "-" + process.argv[2], "");\nwrite("started");\nsetTimeout(write, 12_000, "late");\n`);
+  const native = (n) => `"${posix(process.execPath)}" "${slow}" ${n}`;
+  writeFileSync(`${dir}/pacer-sh`, `#!/bin/sh\n(${late(1)}) &\n${native(2)}\n`, { mode: 0o755 });
+  writeFileSync(`${dir}/pacer.cmd`, `@echo off\r\n${native(3)}\r\n`);
+  const check = (claim_check) => ({ claim_check_seconds: 4, repos: { "acme/web": { claim_check } } });
+  const claim = (rule) => offerAndClaim(dsend, drecv, { rule });
+  const from = Date.now();
+  const results = await Promise.all([
+    claim({ pacer: `${dir}/pacer-sh`, pacer_seconds: 4 }),
+    claim(check(`(${late(4)}) & ${late(5)}`)),
+    claim(check(native(6))),
+    ...(onWindows ? [claim({ pacer: `${dir}/pacer.cmd`, pacer_seconds: 4 }), claim(check(`'${dir}/pacer.cmd'`))] : []),
+  ]);
+  for (const r of results) {
+    assert.equal(r.result.code, DECLINED, r.result.out + r.result.err);
+    assert.equal(r.state, "declined");
+    assert.match(r.last, /gave no answer within 4 seconds/);
+  }
+  for (const n of [2, 6, ...(onWindows ? [3] : [])]) assert.ok(existsSync(`${dir}/started-${n}`), `slow program ${n} did start`);
+  await sleep(Math.max(0, from + 25_000 - Date.now()));
+  assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("late")), []);
 });
 
 test("claim rule: teammates and repos off the allow-lists are declined, with the reason, before Pacer is asked", async () => {
@@ -1378,6 +1916,16 @@ test("claim rule: brief-only offers, ask_first and a missing rule ask the person
   assert.deepEqual([answer.outcome, answer.offer], ["ask", json.id]);
 });
 
+test("claim rule: an open offer from a removed member is not mistaken for one from an allowed teammate", async () => {
+  const { zsend, zrecv } = await offerTeam("zsend", "zrecv");
+  const id = (await zsend.as("coord", "POST", "/v1/offers", { to: zrecv.name, ...BRIEF })).data.offer.id;
+  assert.equal((await admin("DELETE", `/v1/admin/members/${zsend.name}`)).status, 200);
+  const setup = claimSetup(zsend);
+  const result = await cliAsync(`${zrecv.name}.laptop`, zrecv.token, ["claim", id], { env: setup.env });
+  assert.equal(result.code, DECLINED, result.err);
+  assert.match(result.out, new RegExp(`${zsend.name}~1 is not on .* allowed teammates`));
+});
+
 test("claim rule: a rule with a mistake in it stops the claim instead of being guessed at", async () => {
   const { bsend, brecv } = await offerTeam("bsend", "brecv");
   const claim = (options) => offerAndClaim(bsend, brecv, options);
@@ -1389,6 +1937,7 @@ test("claim rule: a rule with a mistake in it stops the claim instead of being g
     claim({ rule: { repos: ["acme/web"] } }),
     claim({ rule: { repos: { "acme/web": { claim_chekc: "exit 1" } } } }),
     claim({ rule: { repos: { "acme/web": { claim_check: "true\nfalse" } } } }),
+    claim({ rule: { pacer_seconds: 0 } }),
     claim({ rule: null }),
   ]);
   for (const r of results) {

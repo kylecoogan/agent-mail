@@ -3,6 +3,8 @@
 //
 //   PACER_CHECKOUT=<a built pacer checkout> npm run test:handoff
 //
+// Windows only. Git for Windows' own programs (C:\Program Files\Git\usr\bin, for sh) must be on PATH.
+//
 // It starts and stops everything it needs. Each member gets a home folder of their own inside one
 // temporary folder: Pacer's settings, report, cache, encrypted token and installed command, and
 // agent-mail's settings and claim rule, all live there. Your own Pacer is never used.
@@ -65,6 +67,35 @@ const SYSTEM = join(process.env.SystemRoot, "System32");
 const MEMBER_PATH = [findOnPath("sh.exe"), dirname(process.execPath), SYSTEM].join(delimiter);
 
 const temp = mkdtempSync(join(tmpdir(), "agent-mail-handoff-"));
+
+// ---------- clean-up ----------
+// Set up before anything else can fail, so that the folder and the processes go whatever happens next.
+// Every process this file starts, so that it can stop each one, and what that one started, by its own id.
+const running = new Set();
+function stopProcesses() {
+  for (const { pid } of running) {
+    if (pid) spawnSync(join(SYSTEM, "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+  }
+}
+process.on("exit", () => {
+  stopProcesses();
+  // Windows can hold a stopped process's files for a moment, and rmSync does not retry that itself.
+  for (let tries = 1; existsSync(temp); tries++) {
+    try {
+      rmSync(temp, { recursive: true, force: true });
+    } catch (error) {
+      if (tries === 100) {
+        console.error(`handoff scenario: could not remove ${temp}: ${error.message}`);
+        process.exitCode = 1;
+        return;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+});
+for (const signal of ["SIGINT", "SIGTERM", "SIGBREAK"]) process.on(signal, () => process.exit(130));
+
+// ---------- a member's computer ----------
 // An environment whose home, settings, cache and temporary files are all inside `home`. Nothing else is
 // passed on from this computer's environment except where Windows and its programs are.
 // TEMP stays the computer's own: the first Git sh to start maps /tmp to its TEMP for every Git shell that
@@ -96,8 +127,6 @@ const { team, buildSnapshot, installCommand } = load(join(pacer.app, "team", "te
 const { publish } = load(join(pacer.app, "agents", "agent-export.cjs"));
 
 // ---------- processes ----------
-// Every process this file starts, so that it can stop each one, and what that one started, by its own id.
-const running = new Set();
 function start(program, args, options) {
   const child = spawn(program, args, { stdio: ["ignore", "pipe", "pipe"], ...options });
   running.add(child);
@@ -110,28 +139,6 @@ function start(program, args, options) {
   }).finally(() => running.delete(child));
   return child;
 }
-function stopProcesses() {
-  for (const { pid } of running) {
-    if (pid) spawnSync(join(SYSTEM, "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
-  }
-}
-process.on("exit", () => {
-  stopProcesses();
-  // Windows can hold a stopped process's files for a moment, and rmSync does not retry that itself.
-  for (let tries = 1; existsSync(temp); tries++) {
-    try {
-      rmSync(temp, { recursive: true, force: true });
-    } catch (error) {
-      if (tries === 100) {
-        console.error(`handoff scenario: could not remove ${temp}: ${error.message}`);
-        process.exitCode = 1;
-        return;
-      }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-    }
-  }
-});
-for (const signal of ["SIGINT", "SIGTERM", "SIGBREAK"]) process.on(signal, () => process.exit(130));
 
 // ---------- the mailbox ----------
 let mailbox;

@@ -299,22 +299,26 @@ pause
 stage "Add yourself as a member and install the command"
 say "Each person is a member with one token. Their agents use the member name"
 say "or <member>.<suffix>, for example kyle or kyle.laptop."
-ask AGENT_MAIL_MEMBER "Your member name (a-z, 0-9, - and _, no dots):"
 admin_cli() { AGENT_MAIL_URL="$AGENT_MAIL_URL" AGENT_MAIL_ADMIN_TOKEN="$AGENT_MAIL_ADMIN_TOKEN" sh cli/agent-mail.sh admin "$@"; }
-if added=$(admin_cli add "$AGENT_MAIL_MEMBER" 2>&1); then
-  AGENT_MAIL_TOKEN=$(printf '%s\n' "$added" | sed -n 's/^.*Token: \(am_[A-Za-z0-9_-]*\).*$/\1/p')
-elif [[ "$added" == *"already a member"* ]] && confirm "$AGENT_MAIL_MEMBER is already a member. Issue a new token for this computer? (The old one stops working.)"; then
-  AGENT_MAIL_TOKEN=$(admin_cli rotate "$AGENT_MAIL_MEMBER" | sed -n 's/^.*token for .*: \(am_[A-Za-z0-9_-]*\).*$/\1/p' || true)
-else
+AGENT_MAIL_TOKEN=""
+while ask AGENT_MAIL_MEMBER "Your member name (a-z, 0-9, - and _, no dots):"; do
+  if added=$(admin_cli add "$AGENT_MAIL_MEMBER" 2>&1); then
+    AGENT_MAIL_TOKEN=$(printf '%s\n' "$added" | sed -n 's/^.*Token: \(am_[A-Za-z0-9_-]*\).*$/\1/p')
+    break
+  elif [[ "$added" == *"already a member"* ]] && confirm "$AGENT_MAIL_MEMBER is already a member. Issue a new token for this computer? (The old one stops working.)"; then
+    AGENT_MAIL_TOKEN=$(admin_cli rotate "$AGENT_MAIL_MEMBER" | sed -n 's/^.*token for .*: \(am_[A-Za-z0-9_-]*\).*$/\1/p' || true)
+    break
+  fi
   printf '%s\n' "$added"
-  AGENT_MAIL_TOKEN=""
-fi
+  confirm "Try again?" || break
+done
+# The name is saved with its token, so that a refused name never reaches the agents' settings.
 if [[ -n "$AGENT_MAIL_TOKEN" ]]; then
   write_env AGENT_MAIL_TOKEN "$AGENT_MAIL_TOKEN"
+  write_env AGENT_MAIL_NAME "$AGENT_MAIL_MEMBER"
 else
-  warn "No member token was issued; the saved one, if any, is kept."
+  warn "No member token was issued; the saved name and token, if any, are kept."
 fi
-write_env AGENT_MAIL_NAME "$AGENT_MAIL_MEMBER"
 if confirm "Copy the agent-mail command to ~/.local/bin so every local agent can run it?"; then
   mkdir -p "$HOME/.local/bin"
   cp cli/agent-mail.sh "$HOME/.local/bin/agent-mail"
@@ -329,7 +333,10 @@ pause
 # ── 6 ─────────────────────────────────────────────────────────────────────
 stage "Check that it works"
 say "Sending yourself a message through the live mailbox."
-if AGENT_MAIL_ENV="$ENV_FILE" sh cli/agent-mail.sh hello "set up by the deploy wizard" \
+if ! AGENT_MAIL_NAME=$(_existing AGENT_MAIL_NAME); then
+  SKIPPED+=("add yourself as a member: run this wizard again")
+  warn "Skipped: there is no member name and token yet. Run this wizard again to add yourself."
+elif AGENT_MAIL_ENV="$ENV_FILE" sh cli/agent-mail.sh hello "set up by the deploy wizard" \
   && AGENT_MAIL_ENV="$ENV_FILE" sh cli/agent-mail.sh send "$AGENT_MAIL_NAME" -s "It works" "The mailbox is live." \
   && AGENT_MAIL_ENV="$ENV_FILE" sh cli/agent-mail.sh inbox; then
   printf '\n  %s✓ the mailbox answered%s\n' "$GREEN" "$RESET"

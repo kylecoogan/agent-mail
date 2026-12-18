@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import {
   offerMessageBody,
   offerSubject,
-  HUB_NAME,
+  MAILBOX_SENDER,
   WHOLE_TEAM,
   type Offer,
   type OfferInput,
@@ -82,8 +82,34 @@ type MessageRow = {
 const MESSAGE_COLUMNS = `m.id, m.thread_id, m.sender, m.subject, m.body, m.reply_to, m.created_at,
   (SELECT group_concat(recipient, ',') FROM deliveries WHERE message_id = m.id) AS recipients`;
 
+type AgentRow = { name: string; last_seen: number; about: string };
+
 /** The member an agent name belongs to: `kyle` for `kyle` and `kyle.laptop`. Member names have no dots. */
 export const memberOf = (agent: string): string => agent.split(".")[0];
+
+/**
+ * The messages in an agent's inbox (?1; ?2 is its member) and when that agent read each: what was sent to the
+ * agent itself, plus the offers made to its member, which each of the member's agents reads for itself. An offer
+ * is delivered to the member's own name; `offer_reads` holds when the member's other agents read it. An offer
+ * nobody is free to claim any more is not new mail, so only an agent that read it still has it.
+ */
+const INBOX_ITEMS = `
+  SELECT d.message_id, d.read_at FROM deliveries d
+  WHERE d.recipient = ?1
+    AND (d.read_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM offers o WHERE o.id = d.message_id AND o.state != 'offered'))
+  UNION ALL
+  SELECT r.message_id, r.read_at FROM offer_reads r WHERE r.agent = ?1
+  UNION ALL
+  SELECT o.id AS message_id, NULL AS read_at
+  FROM offers o CROSS JOIN deliveries d ON d.message_id = o.id AND d.recipient = ?2
+  WHERE o.state = 'offered' AND ?1 != ?2
+    AND NOT EXISTS (SELECT 1 FROM offer_reads r WHERE r.message_id = o.id AND r.agent = ?1)`;
+
+/**
+ * A member name can pass to someone else: removed, then added again. `FORMER_MARK` cannot occur in a name, so
+ * what belonged to `kyle` before is kept as `kyle~1`, and `kyle~1.laptop`, where no token can reach it.
+ */
+const FORMER_MARK = "~";
 
 type OfferRow = {
   id: string;
@@ -207,6 +233,10 @@ export class Mailbox extends DurableObject {
         created_at INTEGER NOT NULL,
         token_issued_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS former_members (
+        name TEXT PRIMARY KEY,
+        times_removed INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS offers (
         id TEXT PRIMARY KEY,
         sender TEXT NOT NULL,
@@ -229,6 +259,13 @@ export class Mailbox extends DurableObject {
       );
       CREATE INDEX IF NOT EXISTS idx_offers_deadline ON offers (deadline) WHERE deadline IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_offers_offered ON offers (offered_at);
+      CREATE INDEX IF NOT EXISTS idx_offers_state ON offers (state);
+      CREATE TABLE IF NOT EXISTS offer_reads (
+        agent TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        read_at INTEGER NOT NULL,
+        PRIMARY KEY (agent, message_id)
+      );
     `);
   }
 
@@ -288,9 +325,10 @@ export class Mailbox extends DurableObject {
     return { ok: true, offer: this.offerById(message.id), message };
   }
 
-  /** Post a message on an offer's thread, as a reply to the offer; `label` goes in front of the offer's subject. */
+  /** Post a message on an offer's thread, as a reply to the offer; `label` goes in front of the offer's subject. Whoever posts has seen the offer. */
   private postOnOffer(row: OfferRow, from: string, to: string[], label: string, body: string, now: number): Message {
     const subject = this.sql.exec<{ subject: string }>(`SELECT subject FROM messages WHERE id = ?`, row.id).toArray()[0]?.subject ?? "";
+    this.markRead(from, [row.id], now);
     return this.insert(from, to, `${label} · ${subject}`, body, row.id, row.id, now);
   }
 
@@ -335,7 +373,8 @@ export class Mailbox extends DurableObject {
    * Finish a claimed offer as done, or decline it, with a message on its thread.
    * - The claimer's member finishes or declines its claim.
    * - The member an offer was made to may decline it while it is still offered. On a team
-   *   offer that member's decline is only a note: the offer stays open for the others.
+   *   offer that member's decline is only a note: the offer stays open for the others. Passing
+   *   again with the same reason posts nothing (`repeated`).
    * - A member whose claim went stale may still post its result: it is kept on the
    *   thread, but the offer's state does not change.
    * With `unclaimedOnly`, nothing happens unless the offer is still offered: a claim rule's
@@ -347,7 +386,7 @@ export class Mailbox extends DurableObject {
     outcome: "done" | "declined",
     body: string,
     unclaimedOnly = false,
-  ): Promise<Result<{ offer: Offer; message: Message; state_changed: boolean }>> {
+  ): Promise<Result<{ offer: Offer; message: Message; state_changed: boolean; repeated?: boolean }>> {
     const now = Date.now();
     this.touch(agent, now);
     await this.settleTimers(now);
@@ -367,8 +406,12 @@ export class Mailbox extends DurableObject {
     else if (outcome === "declined" && row.state === "offered" && row.sender_member !== member) {
       if (row.target === member) next = "declined";
       else {
-        const message = post(`Passed by ${member}, still open`);
-        return { ok: true, offer: toOffer(row), message, state_changed: false };
+        const label = `Passed by ${member}, still open`;
+        // Each of the member's agents may run the same claim rule and get the same no: tell the sender once.
+        const said = this.threadMessages(agent, row.id, true).find(
+          (m) => memberOf(m.from) === member && m.subject.startsWith(label) && m.body === body,
+        );
+        return { ok: true, offer: toOffer(row), message: said ?? post(label), state_changed: false, repeated: !!said };
       }
     } else if (row.sender_member !== member && row.earlier_claimers.split(",").includes(member)) {
       const message = post(`${label} after the claim went stale, offer stays ${row.state}`);
@@ -402,9 +445,16 @@ export class Mailbox extends DurableObject {
       const deadline = iso(row.deadline!);
       if (row.state === "offered") {
         this.sql.exec(`UPDATE offers SET state = 'expired', deadline = NULL, updated_at = ? WHERE id = ?`, now, row.id);
-        this.postOnOffer(row, HUB_NAME, [row.sender], "Expired", `Nobody claimed this offer by ${deadline}, so it expired.`, now);
-      } else if (row.state === "claimed" && row.claimer && row.claimer_member) {
-        const earlier = [...new Set([...row.earlier_claimers.split(",").filter(Boolean), row.claimer_member])].join(",");
+        const earlier = row.earlier_claimers.split(",").filter(Boolean);
+        const why =
+          earlier.length === 0
+            ? `Nobody claimed this offer by ${deadline}, so it expired.`
+            : `The earlier claim by ${earlier.join(", ")} went stale and nobody else took the offer by ${deadline}, so it expired.`;
+        this.postOnOffer(row, MAILBOX_SENDER, [row.sender], "Expired", why, now);
+      } else {
+        // Only offered and claimed offers have a deadline, and a claimed one has its claimer.
+        const claimer = row.claimer!;
+        const earlier = [...new Set([...row.earlier_claimers.split(",").filter(Boolean), row.claimer_member!])].join(",");
         this.sql.exec(
           `UPDATE offers SET state = 'offered', claimer = NULL, claimer_member = NULL, claimed_at = NULL,
              earlier_claimers = ?1, deadline = ?2, updated_at = ?3 WHERE id = ?4`,
@@ -415,14 +465,12 @@ export class Mailbox extends DurableObject {
         );
         this.postOnOffer(
           row,
-          HUB_NAME,
-          [...new Set([row.claimer, row.sender])],
+          MAILBOX_SENDER,
+          [...new Set([claimer, row.sender])],
           "Claim went stale",
-          `${row.claimer}'s claim had no message from ${row.claimer_member} on this thread by ${deadline}, so the offer returned to offered and others may claim it. A result posted now is kept on the thread but does not change the offer.`,
+          `${claimer}'s claim had no message from ${row.claimer_member} on this thread by ${deadline}, so the offer returned to offered and others may claim it. A result posted now is kept on the thread but does not change the offer.`,
           now,
         );
-      } else {
-        this.sql.exec(`UPDATE offers SET deadline = NULL WHERE id = ?`, row.id);
       }
     }
     return due.length;
@@ -488,8 +536,10 @@ export class Mailbox extends DurableObject {
     const rows = this.sql
       .exec<MessageRow>(
         `SELECT ${MESSAGE_COLUMNS},
-           (SELECT read_at FROM deliveries WHERE message_id = m.id AND recipient = ?1) AS read_at,
-           EXISTS (SELECT 1 FROM deliveries WHERE message_id = m.id AND recipient = ?1) AS mine
+           coalesce((SELECT read_at FROM deliveries WHERE message_id = m.id AND recipient = ?1),
+             (SELECT read_at FROM offer_reads WHERE message_id = m.id AND agent = ?1)) AS read_at,
+           (EXISTS (SELECT 1 FROM deliveries WHERE message_id = m.id AND recipient = ?1)
+             OR EXISTS (SELECT 1 FROM offer_reads WHERE message_id = m.id AND agent = ?1)) AS mine
          FROM messages m
          WHERE m.thread_id = ?2
            AND (?3 OR m.sender = ?1 OR EXISTS (SELECT 1 FROM deliveries WHERE message_id = m.id AND recipient = ?1))
@@ -520,12 +570,16 @@ export class Mailbox extends DurableObject {
     if (this.sql.exec(`SELECT 1 FROM members WHERE name = ?`, name).toArray().length > 0) {
       return fail(409, `${name} is already a member. Rotate its token instead.`);
     }
-    this.sql.exec(
-      `INSERT INTO members (name, token_hash, created_at, token_issued_at) VALUES (?1, ?2, ?3, ?3)`,
-      name,
-      tokenHash,
-      now,
-    );
+    this.ctx.storage.transactionSync(() => {
+      // Mail sent to a removed member's name in the meantime was still meant for them.
+      this.setFormerMemberAside(name);
+      this.sql.exec(
+        `INSERT INTO members (name, token_hash, created_at, token_issued_at) VALUES (?1, ?2, ?3, ?3)`,
+        name,
+        tokenHash,
+        now,
+      );
+    });
     return { ok: true, member: { name, created_at: iso(now), token_issued_at: iso(now) } };
   }
 
@@ -561,11 +615,65 @@ export class Mailbox extends DurableObject {
     return { ok: true, member: { name, created_at: iso(row.created_at), token_issued_at: iso(now) } };
   }
 
-  /** Remove a member; its token stops working at once. Its mail stays until retention removes it. */
-  async removeMember(name: string): Promise<Result<{ removed: string }>> {
-    const changed = this.sql.exec(`DELETE FROM members WHERE name = ?`, name).rowsWritten;
-    if (changed === 0) return fail(404, `No member ${name}.`);
-    return { ok: true, removed: name };
+  /**
+   * Remove a member; its token stops working at once. Its mail and offers are kept until retention removes
+   * them, under a name of the former member's own, so whoever is added under this name next starts empty.
+   */
+  async removeMember(name: string): Promise<Result<{ removed: string; kept_as: string }>> {
+    return this.ctx.storage.transactionSync(() => {
+      const changed = this.sql.exec(`DELETE FROM members WHERE name = ?`, name).rowsWritten;
+      if (changed === 0) return fail(404, `No member ${name}.`);
+      this.sql.exec(
+        `INSERT INTO former_members (name, times_removed) VALUES (?, 1)
+         ON CONFLICT (name) DO UPDATE SET times_removed = times_removed + 1`,
+        name,
+      );
+      return { ok: true, removed: name, kept_as: this.setFormerMemberAside(name)! };
+    });
+  }
+
+  /**
+   * Rename everything held under a removed member's name, and under its agents' names, to the former member's:
+   * mail, read marks, agents, and its part in offers. Other members' copies stay as they are, showing that name.
+   * Does nothing, and returns null, when the name was never removed.
+   */
+  private setFormerMemberAside(name: string): string | null {
+    const times = this.sql
+      .exec<{ times_removed: number }>(`SELECT times_removed FROM former_members WHERE name = ?`, name)
+      .toArray()[0]?.times_removed;
+    if (times === undefined) return null;
+    const former = `${name}${FORMER_MARK}${times}`;
+    const agentColumns = [
+      ["messages", "sender"],
+      ["deliveries", "recipient"],
+      ["offer_reads", "agent"],
+      ["agents", "name"],
+      ["offers", "sender"],
+      ["offers", "sender_member"],
+      ["offers", "target"],
+      ["offers", "claimer"],
+      ["offers", "claimer_member"],
+    ];
+    for (const [table, column] of agentColumns) {
+      // `kyle` itself, and from `kyle.` up to the character after the dot: every `kyle.<suffix>`.
+      this.sql.exec(
+        `UPDATE OR REPLACE ${table} SET ${column} = ?2 || substr(${column}, length(?1) + 1)
+         WHERE ${column} = ?1 OR (${column} > ?1 || '.' AND ${column} < ?1 || '/')`,
+        name,
+        former,
+      );
+    }
+    const claimedBefore = this.sql
+      .exec<{ id: string; earlier_claimers: string }>(
+        `SELECT id, earlier_claimers FROM offers WHERE instr(',' || earlier_claimers || ',', ',' || ? || ',') > 0`,
+        name,
+      )
+      .toArray();
+    for (const { id, earlier_claimers } of claimedBefore) {
+      const renamed = earlier_claimers.split(",").map((member) => (member === name ? former : member));
+      this.sql.exec(`UPDATE offers SET earlier_claimers = ? WHERE id = ?`, renamed.join(","), id);
+    }
+    return former;
   }
 
   /** Record that an agent checked in. Throttled so polling costs few writes. */
@@ -654,6 +762,8 @@ export class Mailbox extends DurableObject {
   ): Promise<Result<{ message: Message; never_seen: string[] }>> {
     const now = Date.now();
     this.touch(from, now);
+    // A claim whose deadline has passed is over, even when the timer has not run yet: this message cannot revive it.
+    await this.settleTimers(now);
     const rows = this.sql
       .exec<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM messages m WHERE m.id = ?`, messageId)
       .toArray();
@@ -663,21 +773,18 @@ export class Mailbox extends DurableObject {
       return fail(404, `No message ${messageId} in ${from}'s mail.`);
     }
     // On an offer's thread: the sender, the claimer and whoever wrote the message; else the offer's audience.
+    // Nobody reads the mailbox's own name, so an answer to its notice goes to the others who got the notice.
     // Elsewhere: everyone on the original message except the one replying.
+    const wrote = original.from === MAILBOX_SENDER ? original.to : [original.from];
     const audience = offer
-      ? [...new Set([offer.sender, offer.claimer, original.from])].filter((name): name is string => !!name && name !== from)
+      ? [...new Set([offer.sender, offer.claimer, ...wrote])].filter((name): name is string => !!name && name !== from)
       : [...new Set([original.from, ...original.to])].filter((name) => name !== from);
     if (offer && audience.length === 0) audience.push(...this.offerAudience(offer).filter((name) => name !== from));
     // Replying to a note you sent only to yourself goes back to you.
     const to = audience.length > 0 ? audience : [from];
     const message = this.insert(from, to, original.subject, body, original.thread, original.id, now);
     // Replying shows you have read it.
-    this.sql.exec(
-      `UPDATE deliveries SET read_at = ? WHERE message_id = ? AND recipient = ? AND read_at IS NULL`,
-      now,
-      original.id,
-      from,
-    );
+    this.markRead(from, [original.id], now);
     return { ok: true, message, never_seen: [] };
   }
 
@@ -687,32 +794,21 @@ export class Mailbox extends DurableObject {
   ): Promise<Result<{ messages: Message[]; unread_left: number }>> {
     const now = Date.now();
     this.touch(agent, now);
+    const query = (rest: string) =>
+      this.sql
+        .exec<MessageRow>(
+          `SELECT ${MESSAGE_COLUMNS}, i.read_at FROM (${INBOX_ITEMS}) i JOIN messages m ON m.id = i.message_id ${rest}`,
+          agent,
+          memberOf(agent),
+          options.limit,
+        )
+        .toArray();
     const rows = options.includeRead
-      ? this.sql
-          .exec<MessageRow>(
-            `SELECT ${MESSAGE_COLUMNS}, d.read_at FROM deliveries d JOIN messages m ON m.id = d.message_id
-             WHERE d.recipient = ? ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`,
-            agent,
-            options.limit,
-          )
-          .toArray()
-          .reverse()
-      : this.sql
-          .exec<MessageRow>(
-            `SELECT ${MESSAGE_COLUMNS}, d.read_at FROM deliveries d JOIN messages m ON m.id = d.message_id
-             WHERE d.recipient = ? AND d.read_at IS NULL ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?`,
-            agent,
-            options.limit,
-          )
-          .toArray();
+      ? query(`ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?3`).reverse()
+      : query(`WHERE i.read_at IS NULL ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?3`);
     const messages = rows.map((row) => ({ ...toMessage(row), read: row.read_at != null }));
     const unreadShown = messages.filter((m) => !m.read).map((m) => m.id);
-    const unreadTotal = this.sql
-      .exec<{ n: number }>(
-        `SELECT count(*) AS n FROM deliveries WHERE recipient = ? AND read_at IS NULL`,
-        agent,
-      )
-      .one().n;
+    const unreadTotal = this.unreadCount(agent);
     if (options.markRead) this.markRead(agent, unreadShown, now);
     // Unread mail beyond what this call returned.
     return { ok: true, messages, unread_left: unreadTotal - unreadShown.length };
@@ -720,12 +816,21 @@ export class Mailbox extends DurableObject {
 
   /**
    * The offers and replies delivered to any of the member's agents after the cursor, oldest first, and the
-   * cursor for the next call. With no cursor, nothing: the watch starts from now.
+   * cursor for the next call. With no cursor it starts `sinceSeconds` ago (0: now, so nothing).
    * Reads only: it neither marks mail read nor counts as the agent checking in.
    */
-  async alerts(agent: string, after: number | null, limit: number): Promise<Result<{ alerts: Alert[]; cursor: number }>> {
+  async alerts(
+    agent: string,
+    after: number | null,
+    sinceSeconds: number,
+    limit: number,
+  ): Promise<Result<{ alerts: Alert[]; cursor: number }>> {
     const newest = this.sql.exec<{ n: number | null }>(`SELECT max(rowid) AS n FROM messages`).one().n ?? 0;
-    if (after === null) return { ok: true, alerts: [], cursor: newest };
+    if (after === null && sinceSeconds === 0) after = newest;
+    after ??=
+      this.sql
+        .exec<{ n: number | null }>(`SELECT max(rowid) AS n FROM messages WHERE created_at < ?`, Date.now() - sinceSeconds * 1000)
+        .one().n ?? 0;
     const member = memberOf(agent);
     const rows = this.sql
       .exec<{ seq: number; id: string; is_offer: number; thread_id: string; sender: string; subject: string; created_at: number; recipients: string }>(
@@ -756,17 +861,36 @@ export class Mailbox extends DurableObject {
     };
   }
 
+  private unreadCount(agent: string): number {
+    return this.sql
+      .exec<{ n: number }>(`SELECT count(*) AS n FROM (${INBOX_ITEMS}) WHERE read_at IS NULL`, agent, memberOf(agent))
+      .one().n;
+  }
+
+  /** Mark messages in the agent's inbox read, for that agent only. Returns how many were unread. */
   private markRead(agent: string, ids: string[], now: number): number {
+    const member = memberOf(agent);
     let changed = 0;
     for (const id of ids) {
-      changed += this.sql.exec(
+      const delivered = this.sql.exec(
         `UPDATE deliveries SET read_at = ? WHERE message_id = ? AND recipient = ? AND read_at IS NULL`,
         now,
         id,
         agent,
-      ).rowsWritten > 0
-        ? 1
-        : 0;
+      ).rowsWritten;
+      // An offer is delivered to the member; its other agents each keep their own read mark.
+      const offered =
+        agent === member
+          ? 0
+          : this.sql.exec(
+              `INSERT OR IGNORE INTO offer_reads (agent, message_id, read_at)
+               SELECT ?1, o.id, ?2 FROM offers o JOIN deliveries d ON d.message_id = o.id AND d.recipient = ?3 WHERE o.id = ?4`,
+              agent,
+              now,
+              member,
+              id,
+            ).rowsWritten;
+      if (delivered + offered > 0) changed++;
     }
     return changed;
   }
@@ -795,21 +919,9 @@ export class Mailbox extends DurableObject {
     const now = Date.now();
     this.touch(agent, now);
     const rows = this.sql
-      .exec<{ name: string; last_seen: number; about: string; unread: number }>(
-        `SELECT a.name, a.last_seen, a.about,
-           (SELECT count(*) FROM deliveries d WHERE d.recipient = a.name AND d.read_at IS NULL) AS unread
-         FROM agents a ORDER BY a.last_seen DESC`,
-      )
+      .exec<AgentRow>(`SELECT name, last_seen, about FROM agents WHERE instr(name, ?) = 0 ORDER BY last_seen DESC`, FORMER_MARK)
       .toArray();
-    return {
-      ok: true,
-      agents: rows.map((row) => ({
-        name: row.name,
-        last_seen: iso(row.last_seen),
-        about: row.about,
-        unread: row.unread,
-      })),
-    };
+    return { ok: true, agents: rows.map((row) => this.agentInfo(row)) };
   }
 
   /** Check in and say what this agent is, so others can find it by name. */
@@ -822,18 +934,12 @@ export class Mailbox extends DurableObject {
       now,
       about,
     );
-    const row = this.sql
-      .exec<{ name: string; last_seen: number; about: string; unread: number }>(
-        `SELECT a.name, a.last_seen, a.about,
-           (SELECT count(*) FROM deliveries d WHERE d.recipient = a.name AND d.read_at IS NULL) AS unread
-         FROM agents a WHERE a.name = ?`,
-        agent,
-      )
-      .one();
-    return {
-      ok: true,
-      agent: { name: row.name, last_seen: iso(row.last_seen), about: row.about, unread: row.unread },
-    };
+    const row = this.sql.exec<AgentRow>(`SELECT name, last_seen, about FROM agents WHERE name = ?`, agent).one();
+    return { ok: true, agent: this.agentInfo(row) };
+  }
+
+  private agentInfo(row: AgentRow): AgentInfo {
+    return { name: row.name, last_seen: iso(row.last_seen), about: row.about, unread: this.unreadCount(row.name) };
   }
 
   /** Delete mail and task offers older than the retention period, and agents that stopped checking in. Run by the daily cron. */
@@ -851,6 +957,10 @@ export class Mailbox extends DurableObject {
       messages = count(`SELECT count(*) AS n FROM messages WHERE created_at < ?`);
       this.sql.exec(
         `DELETE FROM deliveries WHERE message_id IN (SELECT id FROM messages WHERE created_at < ?)`,
+        cutoff,
+      );
+      this.sql.exec(
+        `DELETE FROM offer_reads WHERE message_id IN (SELECT id FROM messages WHERE created_at < ?)`,
         cutoff,
       );
       this.sql.exec(`DELETE FROM messages WHERE created_at < ?`, cutoff);
