@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -543,6 +543,24 @@ test("the script's admin commands add, list, rotate and remove members", async (
   assert.match(noAdmin.err, /AGENT_MAIL_ADMIN_TOKEN/);
 });
 
+test("the script refuses a name or message id that would change the address it asks for", async () => {
+  const victim = await addMember("victim");
+  const env = { AGENT_MAIL_ADMIN_TOKEN: ADMIN_TOKEN };
+  for (const odd of [`${victim.name}?x`, `${victim.name}#x`, `x/../${victim.name}`, `${victim.name}%20`, ""]) {
+    for (const action of ["remove", "rotate"]) {
+      const r = cli("sh", name("cli"), ["admin", action, odd], { env });
+      assert.equal(r.code, 2, `${action} ${odd}: ${r.out}`);
+      assert.match(r.err, /member name/);
+    }
+  }
+  assert.equal((await api(victim.name, "GET", "/v1/agents", null, { token: victim.token })).status, 200, "the member and the token are untouched");
+  for (const [command, ...text] of [["thread"], ["offers"], ["reply", "hi"], ["done", "hi"], ["decline", "hi"]]) {
+    const r = cli("sh", name("cli"), [command, "m_x/../../agents?x", ...text]);
+    assert.equal(r.code, 2, `${command}: ${r.out}${r.err}`);
+    assert.match(r.err, /not a message id/);
+  }
+});
+
 test("the script reads its settings file when the environment is empty", async () => {
   const a = name("fileconf");
   const dir = mkdtempSync(join(tmpdir(), "agent-mail-conf-"));
@@ -958,20 +976,21 @@ async function until(check, what, timeoutMs = 120_000) {
 }
 
 // Everything one person's machine has: a settings folder, a stub notifier, a wake endpoint, and a proxy to the mailbox.
-async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, notifierEnd = "exit 0" } = {}) {
+async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, notifierEnd = "exit 0", down = false, polls = 1 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agent-mail-watch-"));
   const notified = join(dir, "notified").replaceAll("\\", "/");
   const notifier = join(dir, "notifier.sh").replaceAll("\\", "/");
   writeFileSync(notifier, `#!/bin/sh\n{ cat; printf '\\036'; } >>'${notified}'\n${notifierEnd}\n`, { mode: 0o755 });
 
-  const w = { dir, wakes: [], requests: [], wakeStatus: 204, mailboxDown: false, output: "", child: null };
+  const w = { dir, wakes: [], requests: [], wakeStatus: 204, mailboxDown: down, downText: "<h1>Bad gateway</h1>", hang: false, output: "", child: null };
   const wake = await listen((request, response) => {
     w.wakes.push(request);
     response.writeHead(w.wakeStatus).end();
   });
   const proxy = await listen(async (request, response) => {
     w.requests.push({ ...request, down: w.mailboxDown });
-    if (w.mailboxDown) return response.writeHead(502, { "content-type": "text/html" }).end("<h1>Bad gateway</h1>");
+    if (w.hang) return;
+    if (w.mailboxDown) return response.writeHead(502, { "content-type": "text/html" }).end(w.downText);
     const { host, connection, "content-length": _, ...headers } = request.headers;
     const answer = await fetch(URL_BASE + request.url, { method: request.method, headers, body: request.body || undefined });
     response.writeHead(answer.status, Object.fromEntries([...answer.headers].filter(([k]) => !/^(content-length|content-encoding|transfer-encoding|connection)$/.test(k))));
@@ -1004,12 +1023,12 @@ async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, n
     });
     for (const stream of [w.child.stdout, w.child.stderr]) stream.setEncoding("utf8").on("data", (text) => (w.output += text));
   };
-  w.stop = async () => {
+  w.stop = async (signal = "TERM") => {
     if (!w.child || w.child.exitCode !== null || w.child.signalCode !== null) return;
     const gone = new Promise((resolve) => w.child.once("exit", resolve));
     const pid = /^pid:(\d+)$/m.exec(w.output)?.[1];
     // As Ctrl-C or a service manager would. Killing it outright on Windows can leave a stuck copy behind.
-    if (pid) spawnSync("sh", ["-c", `kill -TERM ${pid}`]);
+    if (pid) spawnSync("sh", ["-c", `kill -${signal} ${pid}`]);
     const stopped = await Promise.race([gone.then(() => true), new Promise((r) => setTimeout(r, 60_000, false))]);
     if (!stopped) w.child.kill("SIGKILL");
     assert.ok(stopped, "watch stops when asked to");
@@ -1028,7 +1047,7 @@ async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, n
     proxy.server.close();
   });
   w.start();
-  await w.polls(1);
+  if (polls > 0) await w.polls(polls);
   return w;
 }
 
@@ -1185,6 +1204,75 @@ test("watch: hostile mail text reaches every notifier as plain text and runs not
     assert.ok(!w.wakes[0].body.includes("pwn"), "the wake call carries no mail text");
   }
 });
+test("watch: what arrives between the start and the first check that works is announced, and the settings folder is made when missing", { timeout: 300_000 }, async (t) => {
+  const { nsend, nrecv } = await offerTeam("nsend", "nrecv");
+  const offer = async (brief) => (await nsend.as("x", "POST", "/v1/offers", { to: nrecv.name, ...BRIEF, brief })).data.offer.id;
+  await offer("From before the start");
+  await sleep(3_000);
+  // No settings file and no folder for it: everything comes from the environment.
+  const w = await watcher(t, nrecv, { shell: "dash", down: true, env: { AGENT_MAIL_ENV: "" } });
+  const ids = [await offer("First"), await offer("Second")];
+  await w.polls(2);
+  assert.deepEqual(w.notes(), []);
+  w.mailboxDown = false;
+  await until(() => w.notes().length > 0, () => `the notification; output:\n${w.output}`);
+  await w.polls(2);
+  assert.equal(w.notes().length, 1, w.notes().join("\n"));
+  assert.match(w.notes()[0], /^2 offers\n/);
+  assert.doesNotMatch(w.output, /From before the start/);
+  for (const id of ids) assert.ok(w.output.includes(`[${id}]`));
+
+  assert.doesNotMatch(w.output, /cannot write/);
+  await w.stop();
+  const missed = await offer("While stopped");
+  w.start();
+  await until(() => w.output.includes(`[${missed}]`), () => `the offer made while it was stopped; output:\n${w.output}`);
+});
+
+test("watch: more than 20 new items are announced 20 at a time, each once", { timeout: 300_000 }, async (t) => {
+  const { lsend, lrecv } = await offerTeam("lsend", "lrecv");
+  const w = await watcher(t, lrecv);
+  w.mailboxDown = true;
+  const ids = [];
+  for (let i = 1; i <= 25; i++) ids.push((await lsend.as("x", "POST", "/v1/offers", { to: lrecv.name, ...BRIEF, brief: `Task ${i}` })).data.offer.id);
+  w.mailboxDown = false;
+  await until(() => w.wakes.length > 1 && w.notes().length > 1, () => `both notifications; output:\n${w.output}`);
+  await w.polls(2);
+  assert.deepEqual(w.wakes.map((r) => JSON.parse(r.body).ids), [ids.slice(0, 20), ids.slice(20)]);
+  assert.equal(w.notes().length, 2);
+  for (const id of ids) assert.equal(w.output.split(`[${id}]`).length, 2, "the terminal lists every one once");
+});
+
+test("watch: it stops at once when told to, also in the middle of a check, and leaves no temporary files", { timeout: 300_000 }, async (t) => {
+  const { qsend } = await offerTeam("qsend");
+  for (const [shell, signal] of [["sh", "TERM"], ["dash", "HUP"]]) {
+    const TMPDIR = posix(mkdtempSync(join(tmpdir(), "agent-mail-tmp-")));
+    const w = await watcher(t, qsend, { shell, down: true, env: { TMPDIR, AGENT_MAIL_WATCH_SECONDS: "25" }, polls: 0 });
+    const stopping = async () => {
+      const from = Date.now();
+      await w.stop(signal);
+      assert.ok(Date.now() - from < 10_000, `${signal} took ${Date.now() - from} ms`);
+      assert.deepEqual(readdirSync(TMPDIR), [], `no temporary files after ${signal}`);
+    };
+    await until(() => /check failed/.test(w.output), "the first check");
+    await stopping();
+    w.hang = true;
+    const asked = w.requests.length;
+    w.start();
+    await until(() => w.requests.length > asked, "a check that gets no answer");
+    await stopping();
+  }
+});
+
+test("watch: the mailbox's words in an error are shown as they are, under dash too", { timeout: 300_000 }, async (t) => {
+  const { esend } = await offerTeam("esend");
+  const w = await watcher(t, esend, { shell: "dash", polls: 0, down: true });
+  w.downText = "bad \\tgateway \\0101 \\c gone";
+  await until(() => /bad/.test(w.output), () => `the error; output:\n${w.output}`, 20_000);
+  await w.polls(1);
+  assert.ok(w.output.includes(w.downText), w.output);
+});
+
 // ---------- offer timers ----------
 // The deployed timers are 24 h (unclaimed) and 4 h (claim with no update). `npm run dev` keeps them, and
 // the first test below checks them. `npm run dev:short-timers` shortens them so the tests after it can
@@ -1497,11 +1585,11 @@ test("claim rule: an allowed offer is claimed only when the member's Pacer says 
 test("claim rule: with no local Pacer report, the member's own team numbers decide", async () => {
   const { fsend, frecv } = await offerTeam("fsend", "frecv");
   const claim = (member, offer) => offerAndClaim(fsend, frecv, { own: NO_REPORT, member, offer });
-  const [yes, fable, no, unknown] = await Promise.all([
+  const [yes, fable, no, ...failed] = await Promise.all([
     claim(HANDOFF_YES, { provider: "Codex" }),
     claim(HANDOFF_YES, { model: "fable" }),
     claim(HANDOFF_NO),
-    claim({ out: "", exit: 5 }),
+    ...[3, 7, 4, 5, 6, 8, 2].map((exit) => claim({ out: "", exit })),
   ]);
   const base = "[plan][--json][--mode][autonomous][--locked][--provider]";
   assert.equal(yes.result.code, CLAIMED, yes.result.err);
@@ -1509,8 +1597,79 @@ test("claim rule: with no local Pacer report, the member's own team numbers deci
   assert.deepEqual(yes.pacerCalls, [`${base}[Codex]`, `${base}[Codex][--member][${frecv.name}]`]);
   assert.deepEqual(fable.pacerCalls, [`${base}[Claude][--model][fable]`, `${base}[Claude][--model][fable][--member][${frecv.name}]`]);
   assert.equal(no.state, "declined");
-  assert.equal(unknown.state, "declined");
-  assert.match(unknown.last, /exit code 5/);
+  // Pacer's exit codes for `--member`, in words the sender can use.
+  const reasons = [/or from the team/, /or from the team/, /not set up.*or was refused/, /does not list/, /could not be reached/, /token could not be read/, /exit code 2/];
+  failed.forEach((r, i) => {
+    assert.equal(r.state, "declined");
+    assert.match(r.last, /Pacer has no usable report for Claude on this machine/);
+    assert.match(r.last, reasons[i]);
+  });
+});
+
+test("claim rule: the settings file can name the rule, like every other setting", async () => {
+  const { ssend, srecv } = await offerTeam("ssend", "srecv");
+  const setup = claimSetup(ssend);
+  writeFileSync(`${setup.dir}/env`, `AGENT_MAIL_CLAIM_RULE='${setup.dir}/claim-rule.json'\n`);
+  const id = (await ssend.as("coord", "POST", "/v1/offers", { to: srecv.name, ...BRIEF })).data.offer.id;
+  const result = await cliAsync(`${srecv.name}.laptop`, srecv.token, ["claim", id], { env: { AGENT_MAIL_ENV: `${setup.dir}/env` } });
+  assert.equal(result.code, CLAIMED, result.out + result.err);
+});
+
+const onWindows = process.platform === "win32";
+
+test("claim rule: on Windows a pacer.cmd works, by path and where Pacer installs it", { skip: !onWindows && "Windows only" }, async () => {
+  const { wsend, wrecv } = await offerTeam("wsend", "wrecv");
+  const command = (handoff, exit = 0) => {
+    const home = mkdtempSync(join(tmpdir(), "agent-mail-pacer cmd-"));
+    const bin = join(home, ".local", "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "pacer.cmd"),
+      ["@echo off", '>>"%~dp0calls" echo %*', `echo {"version":1,"action":"proceed","handoff":${handoff}}`, `exit /b ${exit}`, ""].join("\r\n"),
+    );
+    return { home, path: join(bin, "pacer.cmd"), calls: () => readFileSync(join(bin, "calls"), "utf8").trim().split(/\r?\n/) };
+  };
+  // This PC may have a real pacer on its PATH, which comes first.
+  const PATH = process.env.PATH.split(delimiter).filter((dir) => !["pacer", "pacer.cmd", "pacer.exe"].some((f) => existsSync(join(dir, f)))).join(delimiter);
+  const [yes, no, noReport, usual] = [command(true), command(false), command(false, 3), command(true)];
+  const claim = (pacer, env = {}) => offerAndClaim(wsend, wrecv, { rule: { pacer }, env });
+  const results = await Promise.all([claim(yes.path), claim(posix(no.path)), claim(noReport.path), claim("", { HOME: usual.home, PATH })]);
+  assert.deepEqual(results.map((r) => r.state), ["claimed", "declined", "declined", "claimed"], JSON.stringify(results.map((r) => r.result)));
+  const asked = "plan --json --mode autonomous --locked --provider Claude";
+  assert.deepEqual(yes.calls(), [asked]);
+  assert.deepEqual(usual.calls(), [asked]);
+  assert.deepEqual(noReport.calls(), [asked, `${asked} --member ${wrecv.name}`]);
+  assert.match(results[1].last, /Pacer says no/);
+  assert.match(results[2].last, /no usable report/);
+});
+
+test("claim rule: a pacer or claim check that takes too long means no claim, and nothing of it keeps running", { timeout: 120_000 }, async () => {
+  const { dsend, drecv } = await offerTeam("dsend", "drecv");
+  const dir = posix(mkdtempSync(join(tmpdir(), "agent-mail-slow-")));
+  // Each of these leaves a "late" file if it, or something it started, outlives the limit.
+  const late = (n) => `sleep 12; : >'${dir}/late-${n}'`;
+  const slow = `${dir}/slow.cjs`;
+  writeFileSync(slow, `const write = (what) => require("fs").writeFileSync("${dir}/" + what + "-" + process.argv[2], "");\nwrite("started");\nsetTimeout(write, 12_000, "late");\n`);
+  const native = (n) => `"${posix(process.execPath)}" "${slow}" ${n}`;
+  writeFileSync(`${dir}/pacer-sh`, `#!/bin/sh\n(${late(1)}) &\n${native(2)}\n`, { mode: 0o755 });
+  writeFileSync(`${dir}/pacer.cmd`, `@echo off\r\n${native(3)}\r\n`);
+  const check = (claim_check) => ({ claim_check_seconds: 4, repos: { "acme/web": { claim_check } } });
+  const claim = (rule) => offerAndClaim(dsend, drecv, { rule });
+  const from = Date.now();
+  const results = await Promise.all([
+    claim({ pacer: `${dir}/pacer-sh`, pacer_seconds: 4 }),
+    claim(check(`(${late(4)}) & ${late(5)}`)),
+    claim(check(native(6))),
+    ...(onWindows ? [claim({ pacer: `${dir}/pacer.cmd`, pacer_seconds: 4 }), claim(check(`'${dir}/pacer.cmd'`))] : []),
+  ]);
+  for (const r of results) {
+    assert.equal(r.result.code, DECLINED, r.result.out + r.result.err);
+    assert.equal(r.state, "declined");
+    assert.match(r.last, /gave no answer within 4 seconds/);
+  }
+  for (const n of [2, 6, ...(onWindows ? [3] : [])]) assert.ok(existsSync(`${dir}/started-${n}`), `slow program ${n} did start`);
+  await sleep(Math.max(0, from + 25_000 - Date.now()));
+  assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("late")), []);
 });
 
 test("claim rule: teammates and repos off the allow-lists are declined, with the reason, before Pacer is asked", async () => {
@@ -1668,6 +1827,7 @@ test("claim rule: a rule with a mistake in it stops the claim instead of being g
     claim({ rule: { repos: ["acme/web"] } }),
     claim({ rule: { repos: { "acme/web": { claim_chekc: "exit 1" } } } }),
     claim({ rule: { repos: { "acme/web": { claim_check: "true\nfalse" } } } }),
+    claim({ rule: { pacer_seconds: 0 } }),
     claim({ rule: null }),
   ]);
   for (const r of results) {

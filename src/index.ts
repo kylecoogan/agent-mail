@@ -7,6 +7,7 @@ import {
   bodyText,
   HttpError,
   limitNumber,
+  sinceSeconds,
   mailbox,
   messageId,
   recipients,
@@ -202,8 +203,9 @@ async function handleApi(request: Request, env: Env, url: URL, asText: boolean):
   }
 
   if (route === "GET /v1/alerts") {
-    const after = alertCursor(url.searchParams.get("after"));
-    const result = unwrap(await box.alerts(me, after, limitNumber(url.searchParams.get("limit"))));
+    const params = url.searchParams;
+    const after = alertCursor(params.get("after"));
+    const result = unwrap(await box.alerts(me, after, sinceSeconds(params.get("since_seconds")), limitNumber(params.get("limit"))));
     return respond(asText, renderAlerts(result.alerts), { agent: me, alerts: result.alerts, cursor: result.cursor }, 200, {
       "x-mail-cursor": String(result.cursor),
     });

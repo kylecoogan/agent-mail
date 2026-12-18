@@ -1,5 +1,5 @@
 #!/bin/sh
-# agent-mail: a DM mailbox for AI agents. Needs only sh and curl.
+# agent-mail: a DM mailbox for AI agents. Needs sh and curl; claim and approve also need node.
 #
 # Settings come from the environment, or from ~/.config/agent-mail/env
 # (or the file named in AGENT_MAIL_ENV) as KEY=value lines:
@@ -16,8 +16,9 @@
 #   AGENT_MAIL_NOTIFIER       a program to show notifications instead of the desktop's
 #                             own: it gets the title on the first line of its stdin and
 #                             the text after it
-# The claim rule is in ~/.config/agent-mail/claim-rule.json (or the file named in
-# AGENT_MAIL_CLAIM_RULE); SETUP.md describes it.
+# and, for claim and approve, optional:
+#   AGENT_MAIL_CLAIM_RULE     the full path of your claim rule (default
+#                             ~/.config/agent-mail/claim-rule.json); SETUP.md describes it
 set -u
 
 usage() {
@@ -32,6 +33,8 @@ agent-mail: send and read DMs between AI agents
       Send a message. Use - as the message to read it from stdin.
   agent-mail reply <id> <message>
       Answer a message; it goes to everyone else on it. - reads stdin.
+      On an offer's thread it goes to the offer's sender, its claimer and
+      whoever wrote the message.
   agent-mail thread <id>
       Show a whole conversation.
   agent-mail agents
@@ -74,7 +77,8 @@ EOF
 }
 
 die() {
-  echo "agent-mail: $*" >&2
+  # Not echo: some shells' echo acts on backslashes, and this can hold text from outside.
+  printf 'agent-mail: %s\n' "$*" >&2
   exit 2
 }
 
@@ -100,6 +104,7 @@ if [ -r "$env_file" ]; then
       AGENT_MAIL_WAKE_URL=*) : "${AGENT_MAIL_WAKE_URL:=$(value "$line")}" ;;
       AGENT_MAIL_WATCH_SECONDS=*) : "${AGENT_MAIL_WATCH_SECONDS:=$(value "$line")}" ;;
       AGENT_MAIL_NOTIFIER=*) : "${AGENT_MAIL_NOTIFIER:=$(value "$line")}" ;;
+      AGENT_MAIL_CLAIM_RULE=*) : "${AGENT_MAIL_CLAIM_RULE:=$(value "$line")}" ;;
     esac
   done <"$env_file"
 fi
@@ -117,27 +122,61 @@ need_settings() {
   command -v curl >/dev/null 2>&1 || die "curl is not installed"
 }
 
-tmp=
-cleanup() { [ -z "$tmp" ] || rm -rf "$tmp"; }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+# check_id ID: ids go into the address, so one with other characters could ask for something else.
+check_id() {
+  case $1 in
+    *[!a-z0-9_]* | '') die "$command: $1 is not a message id; they look like m_k3x9p2abcd7q" ;;
+  esac
+}
 
-# request METHOD PATH [curl arguments...]
-# Leaves the body in $tmp/body and the headers in $tmp/head; sets $status.
-request() {
+tmp=
+child=
+cleanup() {
+  [ -z "$child" ] || { kill "$child" && wait "$child"; } 2>/dev/null
+  [ -z "$tmp" ] || rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+need_tmp() { [ -n "$tmp" ] || tmp=$(mktemp -d) || die "cannot make a temporary folder"; }
+
+# interruptibly COMMAND...: run it in the background and wait. A signal ends `wait` at once, but would
+# only be acted on after a command in the foreground. Not for commands that read stdin.
+interruptibly() {
+  "$@" &
+  child=$!
+  wait "$child"
+  set -- "$?"
+  child=
+  return "$1"
+}
+
+# try_request METHOD PATH [curl arguments...]
+# Leaves the body in $tmp/body and the headers in $tmp/head; sets $status. Fails if there is no answer.
+# With $watching set it can be interrupted, and cannot send stdin.
+try_request() {
   method=$1
   path=$2
   shift 2
-  [ -n "$tmp" ] || tmp=$(mktemp -d) || die "cannot make a temporary folder"
+  need_tmp
   case $path in
     *\?*) sep='&' ;;
     *) sep='?' ;;
   esac
   [ -z "$NAME" ] || set -- "$@" -H "X-Agent: $NAME"
   [ -z "$TOKEN" ] || set -- "$@" -H "Authorization: Bearer $TOKEN"
-  status=$(curl -sS --max-time 30 -X "$method" -o "$tmp/body" -D "$tmp/head" -w '%{http_code}' \
-    "$@" "$URL$path${sep}format=$FORMAT") || die "could not reach $URL"
+  set -- -sS --max-time 30 -X "$method" -o "$tmp/body" -D "$tmp/head" -w '%{http_code}' \
+    "$@" "$URL$path${sep}format=$FORMAT"
+  if [ -n "${watching:-}" ]; then
+    interruptibly curl "$@" >"$tmp/status" && status=$(cat "$tmp/status")
+  else
+    status=$(curl "$@")
+  fi
 }
+
+request() { try_request "$@" || die "could not reach $URL"; }
 
 # Print the body; fail if the mailbox said no.
 finish() {
@@ -159,14 +198,12 @@ header() {
   tr -d '\r' <"$tmp/head" | awk -v want="$1" -F': *' 'tolower($1) == want { sub(/^[^:]*: */, ""); print; exit }'
 }
 
-# message_from ARGS...: the message is the arguments joined, or stdin for "-".
-read_message() {
-  if [ "$#" -eq 1 ] && [ "$1" = "-" ]; then
-    cat
-  else
-    [ "$#" -gt 0 ] || die "no message given (pass it as an argument, or - to read stdin)"
-    printf '%s' "$*"
-  fi
+# save_message ARGS...: put the message in $tmp/message. It is the arguments joined, or stdin for "-".
+# Give it to curl on stdin, as "body@-" <"$tmp/message": a native Windows curl cannot open sh's /tmp paths.
+save_message() {
+  [ "$#" -gt 0 ] || die "no message given (pass it as an argument, or - to read stdin)"
+  need_tmp
+  if [ "$*" = "-" ]; then cat; else printf '%s' "$*"; fi >"$tmp/message" || exit 2
 }
 
 do_inbox() {
@@ -217,11 +254,9 @@ do_send() {
     esac
     shift
   done
-  [ -n "$to" ] || die "send: say who it is for, like: agent-mail send codex-cloud \"hello\""
+  [ -n "$to" ] || die "send: say who it is for, like: agent-mail send sam \"hello\""
   need_settings
-  [ -n "$tmp" ] || tmp=$(mktemp -d) || die "cannot make a temporary folder"
-  read_message "$@" >"$tmp/message" || exit 2
-  # The body goes to curl on stdin: a native Windows curl cannot open sh's /tmp paths.
+  save_message "$@"
   request POST /v1/messages --data-urlencode "to=$to" --data-urlencode "subject=$subject" \
     --data-urlencode "body@-" <"$tmp/message"
   finish
@@ -231,10 +266,9 @@ do_reply() {
   [ "$#" -ge 1 ] || die "reply: give the message id, like: agent-mail reply m_k3x9p2abcd7q \"on it\""
   id=$1
   shift
+  check_id "$id"
   need_settings
-  [ -n "$tmp" ] || tmp=$(mktemp -d) || die "cannot make a temporary folder"
-  read_message "$@" >"$tmp/message" || exit 2
-  # The body goes to curl on stdin: a native Windows curl cannot open sh's /tmp paths.
+  save_message "$@"
   request POST "/v1/messages/$id/reply" --data-urlencode "body@-" <"$tmp/message"
   finish
 }
@@ -263,9 +297,7 @@ do_offer() {
   done
   [ -n "$to" ] || die "offer: say who it is for: a member name, or team"
   need_settings
-  [ -n "$tmp" ] || tmp=$(mktemp -d) || die "cannot make a temporary folder"
-  read_message "$@" >"$tmp/message" || exit 2
-  # The brief goes to curl on stdin: a native Windows curl cannot open sh's /tmp paths.
+  save_message "$@"
   request POST /v1/offers --data-urlencode "to=$to" --data-urlencode "link=$link" --data-urlencode "repo=$repo" \
     --data-urlencode "size=$size" --data-urlencode "provider=$provider" --data-urlencode "model=$model" \
     --data-urlencode "brief@-" <"$tmp/message"
@@ -279,7 +311,7 @@ do_offers() {
     case $arg in
       --all) state=all ;;
       -*) die "offers: unknown option $arg" ;;
-      *) id=$arg ;;
+      *) id=$arg; check_id "$id" ;;
     esac
   done
   need_settings
@@ -294,9 +326,9 @@ finish_offer() {
   [ "$#" -ge 1 ] || die "$action: give the offer id, like: agent-mail $action m_k3x9p2abcd7q \"...\""
   id=$1
   shift
+  check_id "$id"
   need_settings
-  [ -n "$tmp" ] || tmp=$(mktemp -d) || die "cannot make a temporary folder"
-  read_message "$@" >"$tmp/message" || exit 2
+  save_message "$@"
   request POST "/v1/offers/$id/$action" --data-urlencode "body@-" <"$tmp/message"
   finish
 }
@@ -340,7 +372,7 @@ choose_notifier() {
     *) notifier=notify-send ;;
   esac
   command -v "$notifier" >/dev/null 2>&1 ||
-    echo "agent-mail: no $notifier here, so no desktop notifications; new mail is only listed below. Set AGENT_MAIL_NOTIFIER to use another program." >&2
+    printf 'agent-mail: no %s here, so no desktop notifications; new mail is only listed below. Set AGENT_MAIL_NOTIFIER to use another program.\n' "$notifier" >&2
 }
 
 # A Windows toast, with the title on the first line of stdin and the text after it. Windows shows it under
@@ -439,19 +471,25 @@ load_cursor() {
 save_cursor() {
   [ "$cursor" != "$saved" ] || return 0
   saved=$cursor
+  # Someone who keeps their settings in the environment may not have the folder yet.
+  mkdir -p "$(dirname "$seen_file")" 2>/dev/null
   { printf '%s %s\n' "$cursor" "$URL" >"$seen_file.new" && mv "$seen_file.new" "$seen_file"; } 2>/dev/null && return 0
-  [ -n "$save_failed" ] || echo "agent-mail: cannot write $seen_file; after a restart, mail that arrived while watch was off will not be announced" >&2
+  [ -n "$save_failed" ] || printf 'agent-mail: cannot write %s; after a restart, mail that arrived while watch was off will not be announced\n' "$seen_file" >&2
   save_failed=1
 }
 
 # check_mail: list the offers and replies after $cursor in $tmp/alerts and move $cursor past them.
-# When that fails it sets $problem and returns 1; the next check asks for the same mail again.
+# When that fails it sets $problem and returns 1; the next check asks for the same mail again. Before
+# the first check that works there is no cursor, so it asks for what arrived since watch started.
 check_mail() {
   # The system may clean up old temporary folders while this runs for weeks.
   [ -d "$tmp" ] || tmp=$(mktemp -d) || { problem="cannot make a temporary folder"; return 1; }
-  # request ends the shell when it cannot reach the mailbox, so it runs in one of its own.
-  status=$(request GET "/v1/alerts?after=$cursor" 2>/dev/null; printf '%s' "$status") ||
-    { problem="could not reach $URL"; return 1; }
+  since=0
+  # A second more, for the part of a second that `date` leaves out.
+  [ -z "$reported" ] || since=$(($(date +%s) - started + 1))
+  [ "$since" -ge 0 ] || since=0
+  if [ -n "$cursor" ]; then from="after=$cursor"; else from="since_seconds=$since"; fi
+  try_request GET "/v1/alerts?$from" 2>/dev/null || { problem="could not reach $URL"; return 1; }
   if [ "$status" != 200 ]; then
     problem="HTTP $status from $URL: $(head -n 1 "$tmp/body" | cut -c 1-200 | tr -d '\000-\037\177')"
     return 1
@@ -480,8 +518,10 @@ do_watch() {
   saved=$cursor
   save_failed=
   reported=
+  watching=1
+  started=$(date +%s)
   echo "Watching for offers and replies to $member and its agents, every $interval s. Ctrl-C stops it."
-  [ -n "$cursor" ] || echo "Mail from before now is not announced: see agent-mail offers and agent-mail inbox."
+  [ -n "$cursor" ] || echo "Mail from before the start is not announced: see agent-mail offers and agent-mail inbox."
   while :; do
     if check_mail; then
       [ -z "$reported" ] || echo "Checking works again."
@@ -490,10 +530,10 @@ do_watch() {
       announce
     elif [ "$problem" != "$reported" ]; then
       # Say it once, not every minute.
-      echo "agent-mail: check failed, still trying: $problem" >&2
+      printf 'agent-mail: check failed, still trying: %s\n' "$problem" >&2
       reported=$problem
     fi
-    sleep "$interval"
+    interruptibly sleep "$interval"
   done
 }
 
@@ -548,8 +588,12 @@ function readRule(text) {
   };
   const want = (ok, what) => ok || die("in the claim rule, " + what);
   want(isObject(raw), "the whole file must be one JSON object");
-  onlyKeys(raw, ["ask_first", "teammates", "repos", "require_pacer", "pacer"], "");
+  onlyKeys(raw, ["ask_first", "teammates", "repos", "require_pacer", "pacer", "pacer_seconds", "claim_check_seconds"], "");
   const { ask_first = false, teammates = [], repos = {}, require_pacer = true, pacer = "" } = raw;
+  const { pacer_seconds = 60, claim_check_seconds = 300 } = raw;
+  for (const [name, seconds] of Object.entries({ pacer_seconds, claim_check_seconds })) {
+    want(Number.isInteger(seconds) && seconds >= 1 && seconds <= 86400, name + " must be a whole number of seconds, 1 to 86400");
+  }
   want(typeof ask_first === "boolean", "ask_first must be true or false");
   want(typeof require_pacer === "boolean", "require_pacer must be true or false");
   want(Array.isArray(teammates) && teammates.every((name) => /^[a-z0-9_-]+$/.test(name)), 'teammates must be a list of member names, like ["sam"]');
@@ -566,6 +610,8 @@ function readRule(text) {
     repos: new Map(Object.entries(repos).map(([repo, settings]) => [repo.toLowerCase(), settings])),
     requirePacer: require_pacer,
     pacer,
+    pacerSeconds: pacer_seconds,
+    claimCheckSeconds: claim_check_seconds,
   };
 }
 
@@ -639,6 +685,8 @@ console.log("number=" + offer.number);
 console.log("provider=" + offer.provider);
 console.log("model=" + offer.model);
 console.log("claim_check=" + (repoSettings?.claim_check ?? ""));
+console.log("pacer_seconds=" + rule.pacerSeconds);
+console.log("claim_check_seconds=" + rule.claimCheckSeconds);
 console.log("require_pacer=" + (rule.requirePacer ? 1 : 0));
 // sh on Windows runs C:/... but not C:\...
 console.log("pacer=" + (/^[A-Za-z]:\\/.test(rule.pacer) ? rule.pacer.replace(/\\/g, "/") : rule.pacer));
@@ -648,10 +696,64 @@ EOF
 # run_claim_js MODE...: stdin goes to claim_js. MSYS must not rewrite the program as if it were a path.
 run_claim_js() { MSYS2_ARG_CONV_EXCL='*' node -e "$(claim_js)" "$@"; }
 
+# Runs the sh script "command" in the folder AGENT_MAIL_RUN, for at most the seconds given. After that it
+# ends the script and everything it started, and leaves the file "timed-out".
+bounded_js() {
+  cat <<'EOF'
+"use strict";
+const { spawn, spawnSync } = require("child_process");
+const { readFileSync, writeFileSync } = require("fs");
+const { AGENT_MAIL_RUN: folder, ...env } = process.env;
+const windows = process.platform === "win32";
+const child = spawn("sh", [folder + "/command"], { env, stdio: ["ignore", "inherit", "inherit"], detached: !windows });
+
+function killAll() {
+  if (!windows) {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {}
+    return;
+  }
+  // Git Bash's programs are not all in one Windows process tree, so end the tree of each one in the script's
+  // process group. Look again after that, for any started meanwhile.
+  const list = 'for p in /proc/[0-9]*; do [ "$(cat "$p/pgid")" != "$0" ] || cat "$p/winpid"; done 2>/dev/null';
+  for (let round = 0; round < 5; round++) {
+    const group = readFileSync(folder + "/command.group", "utf8").trim();
+    const pids = spawnSync("sh", ["-c", list, group], { encoding: "utf8" }).stdout.split(/\s+/).filter(Boolean);
+    if (pids.length === 0) return;
+    spawnSync("taskkill", ["/T", "/F", ...pids.flatMap((pid) => ["/PID", pid])]);
+  }
+}
+
+child.on("error", () => process.exit(127));
+child.on("exit", (code) => process.exit(code ?? 1));
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => { killAll(); process.exit(1); });
+setTimeout(() => {
+  child.removeAllListeners("exit");
+  writeFileSync(folder + "/timed-out", "");
+  killAll();
+  process.exit(1);
+}, process.argv.at(-1) * 1000);
+EOF
+}
+
+# run_bounded SECONDS: run the sh commands on stdin, for at most that long. Sets $code to how they ended, or
+# to "timeout". They get no stdin. Claiming needs node anyway, and sh has no time limit of its own.
+run_bounded() {
+  rm -f "$tmp/timed-out"
+  { printf 'echo "$$" >"$0.group"\n'; cat; } >"$tmp/command"
+  bounded_js | AGENT_MAIL_RUN=$tmp node - "$1"
+  code=$?
+  [ ! -e "$tmp/timed-out" ] || code=timeout
+}
+
+# quoted WORD...: the words as sh code that means exactly them.
+quoted() { for word; do printf "'%s' " "$(printf '%s' "$word" | sed "s/'/'\\\\''/g")"; done; }
+
 # load_offer ID: fetch the offer and weigh it against the claim rule, into the offer_* variables.
 load_offer() {
   id=$1
-  case $id in *[!a-z0-9_]* | '') die "$command: give the offer id, like: agent-mail $command m_k3x9p2abcd7q" ;; esac
+  check_id "$id"
   need_settings
   command -v node >/dev/null 2>&1 || die "$command: the claim rule needs node, which is not installed"
   member=${NAME%%.*}
@@ -680,6 +782,8 @@ load_offer() {
       provider=*) offer_provider=${line#*=} ;;
       model=*) offer_model=${line#*=} ;;
       link=*) offer_link=${line#*=} ;;
+      pacer_seconds=*) pacer_seconds=${line#*=} ;;
+      claim_check_seconds=*) claim_check_seconds=${line#*=} ;;
       require_pacer=*) require_pacer=${line#*=} ;;
       pacer=*) pacer=${line#*=} ;;
     esac
@@ -705,17 +809,28 @@ pacer_agrees() {
   find_pacer
   set -- plan --json --mode autonomous --locked --provider "$offer_provider"
   [ -z "$offer_model" ] || set -- "$@" --model "$offer_model"
-  "$pacer" "$@" </dev/null >"$tmp/pacer"
-  code=$?
+  quoted "$pacer" "$@" >"$tmp/ask"
+  run_bounded "$pacer_seconds" <"$tmp/ask" >"$tmp/pacer"
+  reason="Pacer could not be checked:"
   # Pacer exits 3 when this machine has no usable report: ask about the member from the team's numbers.
   if [ "$code" = 3 ]; then
-    "$pacer" "$@" --member "$member" </dev/null >"$tmp/pacer"
-    code=$?
+    quoted "$pacer" "$@" --member "$member" >"$tmp/ask"
+    run_bounded "$pacer_seconds" <"$tmp/ask" >"$tmp/pacer"
+    none="Pacer has no usable report for $offer_provider on this machine"
+    case $code in
+      3 | 7) reason="$none, or from the team."; return 1 ;;
+      4) reason="$none, and its team mode is not set up or was refused."; return 1 ;;
+      5) reason="$none, and the team does not list $member."; return 1 ;;
+      6) reason="$none, and the team's numbers could not be reached."; return 1 ;;
+      8) reason="$none, and its team token could not be read."; return 1 ;;
+      *) reason="$none, and asking for the team's numbers failed:" ;;
+    esac
   fi
   case $code in
     0) ;;
-    126 | 127) reason="Pacer could not be checked: the pacer command was not found."; return 1 ;;
-    *) reason="Pacer could not be checked: it failed with exit code $code."; return 1 ;;
+    timeout) reason="$reason it gave no answer within $pacer_seconds seconds."; return 1 ;;
+    126 | 127) reason="$reason the pacer command was not found."; return 1 ;;
+    *) reason="$reason it failed with exit code $code."; return 1 ;;
   esac
   answer=$(run_claim_js pacer <"$tmp/pacer")
   [ "$answer" != yes ] || return 0
@@ -738,15 +853,17 @@ ask_person() {
   if [ "$FORMAT" = json ]; then
     printf '{"outcome":"ask","offer":"%s","reason":"%s","approve":"agent-mail approve %s"}\n' "$id" "$reason" "$id"
   else
-    echo "Not claimed: your person decides this one. $reason"
+    printf 'Not claimed: your person decides this one. %s\n' "$reason"
     echo "Tell them about offer $id and stop. To accept it they run this themselves, in their own terminal:"
     echo "  agent-mail approve $id"
   fi
   exit 4
 }
 
-# approve is the only way past "ask the person". It needs a terminal and a typed yes, so an agent's
-# ordinary shell command, or anything piped in, cannot give it.
+# approve is the person's answer to "ask the person". It needs a terminal and a typed yes, so an agent's
+# ordinary shell command, or anything piped in, cannot give it by accident. It is not a lock: the rule is
+# checked on this machine only, so an agent that opens its own terminal, or calls the mailbox's claim
+# address itself, gets past it.
 do_approve() {
   [ "$#" -eq 1 ] || die "approve: give one offer id, like: agent-mail approve m_k3x9p2abcd7q"
   [ -t 0 ] && [ -t 1 ] || die "approve: this is for your person: they run it themselves, in their own terminal. Agents must not run it"
@@ -759,7 +876,7 @@ do_approve() {
   elif pacer_agrees; then
     echo "Pacer: $member is taking $offer_provider handoffs"
   else
-    echo "Pacer: $reason"
+    printf 'Pacer: %s\n' "$reason"
   fi
   printf '\nType yes to claim it for your agents; anything else leaves it open: '
   read -r answer || answer=
@@ -785,13 +902,15 @@ do_claim() {
 # the offer's checked fields in its environment. If it fails, $reason is its output.
 repo_agrees() {
   [ -n "$claim_check" ] || return 0
-  (
-    export AGENT_MAIL_OFFER_ID="$id" AGENT_MAIL_OFFER_REPO="$offer_repo" \
-      AGENT_MAIL_OFFER_LINK="$offer_link" AGENT_MAIL_OFFER_NUMBER="$offer_number"
-    exec sh -c "$claim_check"
-  ) </dev/null >"$tmp/check" 2>&1
-  code=$?
+  {
+    printf 'export '
+    quoted "AGENT_MAIL_OFFER_ID=$id" "AGENT_MAIL_OFFER_REPO=$offer_repo" \
+      "AGENT_MAIL_OFFER_LINK=$offer_link" "AGENT_MAIL_OFFER_NUMBER=$offer_number"
+    printf '\n%s\n' "$claim_check"
+  } >"$tmp/claim-check"
+  run_bounded "$claim_check_seconds" <"$tmp/claim-check" >"$tmp/check" 2>&1
   [ "$code" != 0 ] || return 0
+  [ "$code" != timeout ] || { reason="$offer_repo's claim check gave no answer within $claim_check_seconds seconds."; return 1; }
   reason="$offer_repo's claim check says no (exit code $code):
 $(head -c 4000 "$tmp/check")"
   return 1
@@ -824,6 +943,8 @@ do_admin() {
     list) request GET /v1/admin/members ;;
     add | rotate | remove)
       [ "$#" -eq 1 ] || die "admin $sub: give one member name, like: agent-mail admin $sub kyle"
+      # It goes into the address: kyle?x would remove kyle. The mailbox checks the rest.
+      case $1 in *[!A-Za-z0-9_-]* | '') die "admin $sub: $1 is not a member name: use a-z, 0-9, dash and underscore" ;; esac
       case $sub in
         add) request POST /v1/admin/members --data-urlencode "name=$1" ;;
         rotate) request POST "/v1/admin/members/$1/rotate" ;;
@@ -861,6 +982,7 @@ case $command in
   admin) do_admin "$@" ;;
   thread)
     [ "$#" -ge 1 ] || die "thread: give a message id"
+    check_id "$1"
     need_settings
     request GET "/v1/threads/$1"
     finish

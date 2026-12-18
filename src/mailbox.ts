@@ -816,12 +816,21 @@ export class Mailbox extends DurableObject {
 
   /**
    * The offers and replies delivered to any of the member's agents after the cursor, oldest first, and the
-   * cursor for the next call. With no cursor, nothing: the watch starts from now.
+   * cursor for the next call. With no cursor it starts `sinceSeconds` ago (0: now, so nothing).
    * Reads only: it neither marks mail read nor counts as the agent checking in.
    */
-  async alerts(agent: string, after: number | null, limit: number): Promise<Result<{ alerts: Alert[]; cursor: number }>> {
+  async alerts(
+    agent: string,
+    after: number | null,
+    sinceSeconds: number,
+    limit: number,
+  ): Promise<Result<{ alerts: Alert[]; cursor: number }>> {
     const newest = this.sql.exec<{ n: number | null }>(`SELECT max(rowid) AS n FROM messages`).one().n ?? 0;
-    if (after === null) return { ok: true, alerts: [], cursor: newest };
+    if (after === null && sinceSeconds === 0) after = newest;
+    after ??=
+      this.sql
+        .exec<{ n: number | null }>(`SELECT max(rowid) AS n FROM messages WHERE created_at < ?`, Date.now() - sinceSeconds * 1000)
+        .one().n ?? 0;
     const member = memberOf(agent);
     const rows = this.sql
       .exec<{ seq: number; id: string; is_offer: number; thread_id: string; sender: string; subject: string; created_at: number; recipients: string }>(

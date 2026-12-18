@@ -119,11 +119,18 @@ export function limitNumber(raw: unknown): number {
   return Math.min(n, MAX_LIMIT);
 }
 
-/** Where an alerts call starts: the cursor the last one returned, or null to start from now. */
+/** Where an alerts call starts: the cursor the last one returned, or null when there is none yet. */
 export function alertCursor(raw: unknown): number | null {
   if (raw == null || raw === "") return null;
   const n = Number(raw);
   if (!Number.isSafeInteger(n) || n < 0) throw new HttpError(400, "`after` must be a cursor from an earlier call.");
+  return n;
+}
+
+/** Without a cursor, how far back an alerts call starts. */
+export function sinceSeconds(raw: unknown): number {
+  const n = Number(raw ?? 0);
+  if (!Number.isSafeInteger(n) || n < 0) throw new HttpError(400, "`since_seconds` must be a whole number, 0 or more.");
   return n;
 }
 
