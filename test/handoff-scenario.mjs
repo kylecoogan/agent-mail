@@ -67,8 +67,10 @@ const MEMBER_PATH = [findOnPath("sh.exe"), dirname(process.execPath), SYSTEM].jo
 const temp = mkdtempSync(join(tmpdir(), "agent-mail-handoff-"));
 // An environment whose home, settings, cache and temporary files are all inside `home`. Nothing else is
 // passed on from this computer's environment except where Windows and its programs are.
+// TEMP stays the computer's own: the first Git sh to start maps /tmp to its TEMP for every Git shell that
+// starts while any is open, so a folder of ours there would break other people's shells. TMPDIR moves mktemp.
 function isolatedEnv(home) {
-  const kept = ["SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "ProgramFiles", "ProgramData"];
+  const kept = ["SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "ProgramFiles", "ProgramData", "TEMP", "TMP"];
   const env = {
     ...Object.fromEntries(kept.filter((key) => process.env[key]).map((key) => [key, process.env[key]])),
     PATH: MEMBER_PATH,
@@ -76,11 +78,10 @@ function isolatedEnv(home) {
     USERPROFILE: home,
     APPDATA: join(home, "AppData", "Roaming"),
     LOCALAPPDATA: join(home, "AppData", "Local"),
-    TEMP: join(home, "tmp"),
-    TMP: join(home, "tmp"),
+    TMPDIR: join(home, "tmp"),
     NO_PROXY: "127.0.0.1,localhost",
   };
-  for (const key of ["APPDATA", "LOCALAPPDATA", "TEMP"]) mkdirSync(env[key], { recursive: true });
+  for (const key of ["APPDATA", "LOCALAPPDATA", "TMPDIR"]) mkdirSync(env[key], { recursive: true });
   return env;
 }
 
@@ -157,7 +158,14 @@ before(
       ],
       {
         cwd: ROOT,
-        env: { ...ownEnv, WRANGLER_SEND_METRICS: "false", WRANGLER_REGISTRY_PATH: join(temp, "registry"), WRANGLER_LOG_PATH: join(temp, "logs") },
+        env: {
+          ...ownEnv,
+          TEMP: ownEnv.TMPDIR,
+          TMP: ownEnv.TMPDIR,
+          WRANGLER_SEND_METRICS: "false",
+          WRANGLER_REGISTRY_PATH: join(temp, "registry"),
+          WRANGLER_LOG_PATH: join(temp, "logs"),
+        },
       },
     );
     const healthy = () => fetch(`${url}/healthz`).then((r) => r.ok, () => false);
