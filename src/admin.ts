@@ -19,7 +19,9 @@ function memberInPath(segment: string): string {
   } catch {
     throw new HttpError(400, `Bad member name ${JSON.stringify(segment)} in the address: its % escapes are malformed.`);
   }
-  return memberName(name);
+  // memberName trims, which suits a form field. Here the address must name the member exactly.
+  if (memberName(name) !== name) throw new HttpError(400, `Bad member name ${JSON.stringify(name)} in the address: it must be the exact name, with no spaces around it.`);
+  return name;
 }
 
 function renderMembers(members: MemberInfo[]): string {

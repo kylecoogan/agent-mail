@@ -91,21 +91,27 @@ type AgentRow = { name: string; last_seen: number; about: string };
 export const memberOf = (agent: string): string => agent.split(".")[0];
 
 /**
- * The messages in an agent's inbox (?1; ?2 is its member) and when that agent read each: what was sent to the
- * agent itself, plus what announces an offer to its member, which each of the member's agents reads for itself
- * (`offer_reads`). Only an offer's latest announcement is new mail, and only while the offer is free to claim;
- * an agent that read an earlier one still has it. An agent the same message was sent to directly has it once.
+ * The unread messages in an agent's inbox (?1; ?2 is its member): what was sent to the agent itself, plus what
+ * announces an offer to its member, which each of the member's agents reads for itself (`offer_reads`). Only an
+ * offer's latest announcement is new mail, and only while the offer is free to claim. An agent the same message
+ * was sent to directly has it once. Every prompt of every agent asks for this, so it looks only at unread mail
+ * and open offers, never at what was read or has ended.
  */
-const INBOX_ITEMS = `
-  SELECT message_id, read_at FROM deliveries WHERE recipient = ?1
-  UNION ALL
-  SELECT message_id, read_at FROM offer_reads WHERE agent = ?1
+const UNREAD_ITEMS = `
+  SELECT message_id, read_at FROM deliveries WHERE recipient = ?1 AND read_at IS NULL
   UNION ALL
   SELECT d.message_id, NULL AS read_at
   FROM offers o CROSS JOIN offer_deliveries d ON d.message_id = o.announcement AND d.member = ?2
   WHERE o.state = 'offered'
     AND NOT EXISTS (SELECT 1 FROM offer_reads r WHERE r.message_id = d.message_id AND r.agent = ?1)
     AND NOT EXISTS (SELECT 1 FROM deliveries p WHERE p.message_id = d.message_id AND p.recipient = ?1)`;
+
+/** All the messages in an agent's inbox, and when that agent read each. An offer it read stays, also once it ended. */
+const INBOX_ITEMS = `
+  SELECT message_id, read_at FROM deliveries WHERE recipient = ?1 AND read_at IS NOT NULL
+  UNION ALL
+  SELECT message_id, read_at FROM offer_reads WHERE agent = ?1
+  UNION ALL ${UNREAD_ITEMS}`;
 
 /**
  * A member name can pass to someone else: removed, then added again. `FORMER_MARK` cannot occur in a name, so
@@ -276,7 +282,7 @@ export class Mailbox extends DurableObject {
         message_id TEXT NOT NULL,
         read_at INTEGER NOT NULL,
         PRIMARY KEY (agent, message_id)
-      );
+      ) WITHOUT ROWID;
     `);
   }
 
@@ -834,21 +840,22 @@ export class Mailbox extends DurableObject {
   ): Promise<Result<{ messages: Message[]; unread_left: number }>> {
     const now = Date.now();
     this.touch(agent, now);
-    const query = (rest: string) =>
+    const query = (items: string, order: string) =>
       this.sql
         .exec<MessageRow>(
-          `SELECT ${MESSAGE_COLUMNS}, i.read_at FROM (${INBOX_ITEMS}) i JOIN messages m ON m.id = i.message_id ${rest}`,
+          `SELECT ${MESSAGE_COLUMNS}, i.read_at FROM (${items}) i CROSS JOIN messages m ON m.id = i.message_id ORDER BY ${order} LIMIT ?3`,
           agent,
           memberOf(agent),
           options.limit,
         )
         .toArray();
     const rows = options.includeRead
-      ? query(`ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?3`).reverse()
-      : query(`WHERE i.read_at IS NULL ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?3`);
+      ? query(INBOX_ITEMS, "m.created_at DESC, m.rowid DESC").reverse()
+      : query(UNREAD_ITEMS, "m.created_at ASC, m.rowid ASC");
     const messages = rows.map((row) => ({ ...toMessage(row), read: row.read_at != null }));
     const unreadShown = messages.filter((m) => !m.read).map((m) => m.id);
-    const unreadTotal = this.unreadCount(agent);
+    // Fewer than asked for means that these are all.
+    const unreadTotal = rows.length < options.limit ? unreadShown.length : this.unreadCount(agent);
     if (options.markRead) this.markRead(agent, unreadShown, now);
     // Unread mail beyond what this call returned.
     return { ok: true, messages, unread_left: unreadTotal - unreadShown.length };
@@ -908,7 +915,7 @@ export class Mailbox extends DurableObject {
 
   private unreadCount(agent: string): number {
     return this.sql
-      .exec<{ n: number }>(`SELECT count(*) AS n FROM (${INBOX_ITEMS}) WHERE read_at IS NULL`, agent, memberOf(agent))
+      .exec<{ n: number }>(`SELECT count(*) AS n FROM (${UNREAD_ITEMS})`, agent, memberOf(agent))
       .one().n;
   }
 
