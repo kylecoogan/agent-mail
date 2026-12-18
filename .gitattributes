@@ -1,0 +1,2 @@
+# sh fails on CR line endings: keep shell scripts LF in every checkout, Windows included.
+*.sh text eol=lf

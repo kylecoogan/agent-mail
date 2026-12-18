@@ -69,6 +69,7 @@ test("public pages need no token", async () => {
   assert.match(help.text, new RegExp(URL_BASE.replace(/[.]/g, "\\.") + "/mcp"));
   const script = await api(null, "GET", "/cli", null, { token: null });
   assert.match(script.text, /^#!\/bin\/sh/);
+  assert.ok(!script.text.includes("\r"), "the served script has LF line endings, whatever checkout it came from");
 });
 
 test("the API refuses a missing or wrong token, and a missing name", async () => {
@@ -244,6 +245,13 @@ for (const shell of ["sh", "dash", "bash"]) {
 
     const json = cli(shell, a, ["inbox", "--json"]);
     assert.equal(JSON.parse(json.out).messages[0].body, "got it, thanks");
+
+    // A reply read from stdin keeps unicode, & and $HOME exactly as written.
+    const odd = "naïve café ✓ 日本 & $HOME & 50%\nsecond line";
+    const stdinReply = cli(shell, a, ["reply", id, "-"], { input: odd });
+    assert.equal(stdinReply.code, 0, stdinReply.err);
+    const oddThread = JSON.parse(cli(shell, b, ["thread", id, "--json"]).out);
+    assert.equal(oddThread.messages.at(-1).body, odd);
 
     assert.match(cli(shell, a, ["hello", "local", "test", "agent"]).out, /\(local test agent\)/);
     assert.match(cli(shell, a, ["agents"]).out, new RegExp(`- ${a} \\(you\\)`));

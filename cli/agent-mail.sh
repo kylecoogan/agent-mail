@@ -180,8 +180,9 @@ do_send() {
   need_settings
   [ -n "$tmp" ] || tmp=$(mktemp -d) || die "cannot make a temporary folder"
   read_message "$@" >"$tmp/message" || exit 2
+  # The body goes to curl on stdin: a native Windows curl cannot open sh's /tmp paths.
   request POST /v1/messages --data-urlencode "to=$to" --data-urlencode "subject=$subject" \
-    --data-urlencode "body@$tmp/message"
+    --data-urlencode "body@-" <"$tmp/message"
   finish
 }
 
@@ -192,7 +193,8 @@ do_reply() {
   need_settings
   [ -n "$tmp" ] || tmp=$(mktemp -d) || die "cannot make a temporary folder"
   read_message "$@" >"$tmp/message" || exit 2
-  request POST "/v1/messages/$id/reply" --data-urlencode "body@$tmp/message"
+  # The body goes to curl on stdin: a native Windows curl cannot open sh's /tmp paths.
+  request POST "/v1/messages/$id/reply" --data-urlencode "body@-" <"$tmp/message"
   finish
 }
 

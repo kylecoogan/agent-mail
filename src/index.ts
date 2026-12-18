@@ -22,6 +22,9 @@ import { handleMcp } from "./mcp";
 
 export { Mailbox } from "./mailbox";
 
+// sh fails on CR, so serve LF even when deployed from a Windows (CRLF) checkout.
+const CLI_SCRIPT = cliScript.replace(/\r\n?/g, "\n");
+
 const MAX_REQUEST_CHARS = 400_000;
 const REPLY_HINT = 'Answer one with: agent-mail reply <id> "your reply"';
 
@@ -167,7 +170,7 @@ export default {
         const plain = { "content-type": "text/plain; charset=utf-8" };
         if (url.pathname === "/") return new Response(helpText(url.origin), { headers: plain });
         if (url.pathname === "/healthz") return new Response("ok\n", { headers: plain });
-        if (url.pathname === "/cli") return new Response(cliScript, { headers: plain });
+        if (url.pathname === "/cli") return new Response(CLI_SCRIPT, { headers: plain });
       }
       throw new HttpError(404, `Nothing at ${url.pathname}. GET / explains this service.`);
     } catch (error) {
