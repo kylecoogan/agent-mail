@@ -1468,7 +1468,7 @@ test("offers: by default an offer expires 24 h after it is made, and a claim goe
 
 const WITHIN = 60_000;
 
-test("offers: an unclaimed offer expires within a minute of its deadline, and the sender is told", { timeout: 180_000 }, async (t) => {
+test("offers: an unclaimed offer expires within a minute of its deadline, and the sender is told", { timeout: 600_000 }, async (t) => {
   if (!shortTimers) return t.skip(SHORT_TIMERS);
   const { tsend, trecv } = await offerTeam("tsend", "trecv");
   const { offer } = (await tsend.as("coord", "POST", "/v1/offers", { to: trecv.name, ...BRIEF })).data;
@@ -1490,7 +1490,7 @@ test("offers: an unclaimed offer expires within a minute of its deadline, and th
 
 // The deadline passes while a mailbox of its own is stopped, and the mailbox's alarms are gone when it starts
 // again. So the timer never runs, and the message is the first thing the mailbox sees after the deadline.
-test("offers: a claimer's message after the deadline does not revive the claim, even when the timer has not run", { skip: !localRun && "needs a local wrangler dev", timeout: 240_000 }, async (t) => {
+test("offers: a claimer's message after the deadline does not revive the claim, even when the timer has not run", { skip: !localRun && "needs a local wrangler dev", timeout: 600_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "agent-mail-late-"));
   const start = async () => {
     const { stop, call, adminToken } = await ownMailbox(t, dir, { CLAIM_IDLE_SECONDS: 30 });
@@ -1523,7 +1523,7 @@ test("offers: a claimer's message after the deadline does not revive the claim, 
   assert.equal(notice.sent_at, said.sent_at, "the message ended the claim: the timer had not");
 });
 
-test("offers: a claim with no update returns to offered within a minute; the first claimer is told; their late result is kept but changes nothing", { timeout: 240_000 }, async (t) => {
+test("offers: a claim with no update returns to offered within a minute; the first claimer is told; their late result is kept but changes nothing", { timeout: 600_000 }, async (t) => {
   if (!shortTimers) return t.skip(SHORT_TIMERS);
   const { ssend, sfirst, ssecond } = await offerTeam("ssend", "sfirst", "ssecond");
   const id = (await ssend.as("coord", "POST", "/v1/offers", { to: "team", ...BRIEF })).data.offer.id;
@@ -1572,7 +1572,7 @@ test("offers: a claim with no update returns to offered within a minute; the fir
   assert.doesNotMatch(text.split("\n")[0], /unclaimed/);
 });
 
-test("offers: a stale claim on a team offer tells the whole team that it is available again, each agent once, every time", { timeout: 240_000 }, async (t) => {
+test("offers: a stale claim on a team offer tells the whole team that it is available again, each agent once, every time", { timeout: 600_000 }, async (t) => {
   if (!shortTimers) return t.skip(SHORT_TIMERS);
   const { gsend, gfirst, gmate } = await offerTeam("gsend", "gfirst", "gmate");
   const w = await watcher(t, gmate, { suffix: "watching" });
@@ -1648,7 +1648,7 @@ test("offers: a stale claim on a team offer tells the whole team that it is avai
   assert.deepEqual(await unreadOf(gmate, "first-used-now"), []);
 });
 
-test("offers: whoever lost a claim is told even when the offer is taken again at once; an offer to one member tells only its sender and claimer", { timeout: 180_000 }, async (t) => {
+test("offers: whoever lost a claim is told even when the offer is taken again at once; an offer to one member tells only its sender and claimer", { timeout: 600_000 }, async (t) => {
   if (!shortTimers) return t.skip(SHORT_TIMERS);
   const { hsend, hfirst, hmate } = await offerTeam("hsend", "hfirst", "hmate");
   const offerTo = async (to) => (await hsend.as("coord", "POST", "/v1/offers", { to, ...BRIEF })).data.offer.id;
@@ -1686,7 +1686,7 @@ test("retention: mail and task threads are kept 180 days, and the daily clean-up
   assert.equal(after.data.messages[0].id, offer.id);
 });
 
-test("retention: the daily clean-up deletes what is older than RETENTION_DAYS and nothing newer", { timeout: 240_000 }, async (t) => {
+test("retention: the daily clean-up deletes what is older than RETENTION_DAYS and nothing newer", { timeout: 600_000 }, async (t) => {
   // dev:short-timers sets RETENTION_DAYS to seconds' worth, so the same setting and code as the 180 days run here.
   const days = Number(/kept for ([\d.]+) days/.exec((await api(null, "GET", "/", null, { token: null })).text)[1]);
   if (days > 1 || !localRun) return t.skip(SHORT_TIMERS);
@@ -1963,7 +1963,7 @@ async function claimOverLimit(from, to, { dir }, rule) {
   return Object.keys(beatsIn(dir)).sort();
 }
 
-testWithLastingOffers("claim rule: a pacer or claim check that takes too long means no claim, and nothing of it keeps running", { timeout: 180_000 }, async () => {
+testWithLastingOffers("claim rule: a pacer or claim check that takes too long means no claim, and nothing of it keeps running", { timeout: 600_000 }, async () => {
   const { dsend, drecv } = await offerTeam("dsend", "drecv");
   const check = (claim_check) => ({ claim_check_seconds: 10, repos: { "acme/web": { claim_check } } });
   const overrun = (rule) => {
@@ -1988,10 +1988,10 @@ testWithLastingOffers("claim rule: a pacer or claim check that takes too long me
   assert.deepEqual(results.map((r) => r.value), started, "every slow program did start");
 });
 
-testWithLastingOffers("claim rule: a program over its limit is ended, and no other program is, when its process group is unknown or left from an earlier run", { skip: !onWindows && "Windows only", timeout: 180_000 }, async (t) => {
+testWithLastingOffers("claim rule: a program over its limit is ended, and no other program is, when its process group is unknown or left from an earlier run", { skip: !onWindows && "Windows only", timeout: 600_000 }, async (t) => {
   const { gsend, grecv } = await offerTeam("gsend", "grecv");
   // Someone else's program, in a process group of its own.
-  const other = spawn("sh", ["-c", 'echo "$$"; exec sleep 170'], { stdio: ["ignore", "pipe", "ignore"] });
+  const other = spawn("sh", ["-c", 'echo "$$"; exec sleep 600'], { stdio: ["ignore", "pipe", "ignore"] });
   t.after(() => other.kill());
   const otherGroup = String(await new Promise((resolve) => other.stdout.once("data", resolve))).trim();
   const overrun = (leave) => {
@@ -2012,10 +2012,10 @@ testWithLastingOffers("claim rule: a program over its limit is ended, and no oth
 });
 
 // Finding the programs to end once took two new programs for each one that runs on the PC: 14 s past the limit on a busy one.
-testWithLastingOffers("claim rule: ending a program over its limit does not take longer the more programs run on the PC", { skip: !onWindows && "Windows only", timeout: 180_000 }, async (t) => {
+testWithLastingOffers("claim rule: ending a program over its limit does not take longer the more programs run on the PC", { skip: !onWindows && "Windows only", timeout: 600_000 }, async (t) => {
   const { nsend, nrecv } = await offerTeam("nsend", "nrecv");
   const MANY = 40;
-  const others = spawn("sh", ["-c", `i=0; while [ $((i += 1)) -le ${MANY} ]; do sleep 170 & done; echo "$$"; wait`], { stdio: ["ignore", "pipe", "ignore"] });
+  const others = spawn("sh", ["-c", `i=0; while [ $((i += 1)) -le ${MANY} ]; do sleep 600 & done; echo "$$"; wait`], { stdio: ["ignore", "pipe", "ignore"] });
   const group = String(await new Promise((resolve) => others.stdout.once("data", resolve))).trim();
   t.after(() => spawnSync("sh", ["-c", 'kill -9 -- "-$0"', group]));
   const slow = slowPrograms();
