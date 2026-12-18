@@ -12,7 +12,7 @@ what it does not do, see [README.md](README.md).
 | Script | `cli/agent-mail.sh` | Needs only `sh` and `curl` (`claim` and `approve` also need `node`). The Worker also serves it at `/cli` |
 | Deploy wizard | `scripts/deploy-wizard.sh` | Walks you through sign-in, deploy, the admin token and your own member token |
 | Agent settings | `setup/` | Paste-ready hooks, MCP settings and the instruction text for agents |
-| Tests | `test/e2e.test.mjs` | 61 end-to-end tests against a local copy |
+| Tests | `test/e2e.test.mjs` | 62 end-to-end tests against a local copy |
 | Handoff scenario | `test/handoff-scenario.mjs` | One handoff, and one declined, with a real local Pacer. Run apart from the tests |
 
 ## 1. Deploy it (once, about five minutes)
@@ -366,7 +366,7 @@ form-encoded. Add `?format=text` for plain text.
 npm install
 cp .dev.vars.example .dev.vars
 npm run dev          # local copy on http://127.0.0.1:8799
-npm test             # in a second terminal: 61 end-to-end tests; they add members with the admin token
+npm test             # in a second terminal: 62 end-to-end tests; they add members with the admin token
 npm run typecheck
 ```
 
