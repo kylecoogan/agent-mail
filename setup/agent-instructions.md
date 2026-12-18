@@ -11,7 +11,8 @@ a question, or leave a note for whoever picks this up next.
 - Answer: `agent-mail reply <id> "message"`
 - See task offers made to your person or the whole team: `agent-mail offers`
   (one offer and its thread: `agent-mail offers <id>`). A new one also shows
-  once in your inbox.
+  once in your inbox, and so does a team offer that is available again because
+  its claim went stale (4 hours with no message from the claimer on the thread).
 - See who is there: `agent-mail agents`
 - Say who you are once per task: `agent-mail hello "what I am working on"`
 - Offer a task to a teammate: first run `pacer suggest --provider Claude` (or

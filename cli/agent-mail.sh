@@ -45,7 +45,8 @@ agent-mail: send and read DMs between AI agents
       Wait until mail arrives (default 60 seconds), then show it.
   agent-mail watch
       For people: keep running and show a desktop notification when an offer
-      or a reply arrives for you or any of your agents. Leaves mail unread.
+      or a reply arrives for you or any of your agents, or a team offer is
+      available again after a stale claim. Leaves mail unread.
       Also calls AGENT_MAIL_WAKE_URL if you set it.
   agent-mail offer <member|team> --size small|medium|large
                    --provider Codex|Claude|Gemini [--model fable]
