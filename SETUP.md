@@ -302,6 +302,8 @@ needs `node`.
 | `pacer_seconds` | 60 | How long Pacer may take for one answer |
 | `claim_check_seconds` | 300 | How long a `claim_check` may take |
 
+Keep `pacer_seconds` at 30 or more: `pacer plan` can take about 20 seconds.
+
 An unknown setting or a wrong type stops the claim with an error. The checks
 run in this order:
 
