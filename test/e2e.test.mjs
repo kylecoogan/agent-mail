@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -253,10 +253,9 @@ async function freePort() {
   return port;
 }
 
-// A mailbox of its own, so that all it prints can be read.
-test("the mailbox's log output never holds a token, whether it works, is refused or is malformed", { skip: !localRun && "needs a local wrangler dev", timeout: 180_000 }, async (t) => {
+// A mailbox of its own for one test, with its storage and settings in `dir`. `stop` ends it as a crash would.
+async function ownMailbox(t, dir, vars = {}) {
   const root = fileURLToPath(new URL("..", import.meta.url));
-  const dir = mkdtempSync(join(tmpdir(), "agent-mail-log-"));
   const adminToken = `made-up-admin-${run}`;
   writeFileSync(join(dir, "vars"), `ADMIN_TOKEN=${adminToken}\n`);
   const url = `http://127.0.0.1:${await freePort()}`;
@@ -265,6 +264,7 @@ test("the mailbox's log output never holds a token, whether it works, is refused
     [
       ...[join(root, "node_modules", "wrangler", "bin", "wrangler.js"), "dev", "--ip", "127.0.0.1", "--port", new URL(url).port],
       ...["--inspector-port", String(await freePort()), "--persist-to", join(dir, "state"), "--env-file", join(dir, "vars")],
+      ...Object.entries(vars).flatMap(([key, value]) => ["--var", `${key}:${value}`]),
       "--show-interactive-dev-session=false",
     ],
     {
@@ -274,23 +274,29 @@ test("the mailbox's log output never holds a token, whether it works, is refused
       env: { ...process.env, WRANGLER_SEND_METRICS: "false", WRANGLER_REGISTRY_PATH: join(dir, "registry"), WRANGLER_LOG_PATH: join(dir, "logs") },
     },
   );
-  let printed = "";
-  for (const stream of [wrangler.stdout, wrangler.stderr]) stream.setEncoding("utf8").on("data", (text) => (printed += text));
-  t.after(async () => {
-    const gone = new Promise((resolve) => wrangler.once("close", resolve));
-    if (wrangler.exitCode !== null) return;
+  const box = { url, adminToken, printed: "" };
+  const gone = new Promise((resolve) => wrangler.once("close", resolve));
+  for (const stream of [wrangler.stdout, wrangler.stderr]) stream.setEncoding("utf8").on("data", (text) => (box.printed += text));
+  box.stop = async () => {
+    if (wrangler.exitCode !== null || wrangler.signalCode !== null) return;
     if (onWindows) spawnSync("taskkill", ["/PID", String(wrangler.pid), "/T", "/F"]);
     else process.kill(-wrangler.pid, "SIGKILL");
     await gone;
-  });
-  await until(() => fetch(`${url}/healthz`).then((r) => r.ok, () => false), () => `the second mailbox; output:\n${printed}`);
-
-  const call = (method, path, token, body, agent) =>
+  };
+  t.after(box.stop);
+  await until(() => fetch(`${url}/healthz`).then((r) => r.ok, () => false), () => `a second mailbox; output:\n${box.printed}`);
+  box.call = (method, path, token, body, agent) =>
     fetch(url + path, {
       method,
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...(agent ? { "x-agent": agent } : {}) },
       body,
     });
+  return box;
+}
+
+test("the mailbox's log output never holds a token, whether it works, is refused or is malformed", { skip: !localRun && "needs a local wrangler dev", timeout: 180_000 }, async (t) => {
+  const box = await ownMailbox(t, mkdtempSync(join(tmpdir(), "agent-mail-log-")));
+  const { url, adminToken, call } = box;
   const issued = async (path, body) => (await (await call("POST", path, adminToken, body)).json()).token;
   const first = await issued("/v1/admin/members", '{"name":"lee"}');
   const second = await issued("/v1/admin/members/lee/rotate");
@@ -310,8 +316,8 @@ test("the mailbox's log output never holds a token, whether it works, is refused
 
   // The clean-up's own line shows that what the Worker logs does arrive here.
   assert.equal((await fetch(`${url}/cdn-cgi/local/scheduled`)).status, 200);
-  await until(() => /purge:/.test(printed), () => `the clean-up's log line; output:\n${printed}`, 30_000);
-  for (const token of [adminToken, first, second]) assert.ok(!printed.includes(token), `a token was printed:\n${printed}`);
+  await until(() => /purge:/.test(box.printed), () => `the clean-up's log line; output:\n${box.printed}`, 30_000);
+  for (const token of [adminToken, first, second]) assert.ok(!box.printed.includes(token), `a token was printed:\n${box.printed}`);
 });
 
 test("public pages need no token", async () => {
@@ -1482,41 +1488,39 @@ test("offers: an unclaimed offer expires within a minute of its deadline, and th
   assert.deepEqual(answer.data.message.to, [trecv.name]);
 });
 
-test("offers: a claimer's message after the deadline does not revive the claim, however late the timer runs", { timeout: 240_000 }, async (t) => {
-  if (!shortTimers) return t.skip(SHORT_TIMERS);
-  const { lasend, larecv } = await offerTeam("lasend", "larecv");
-  // The timer runs about 10 ms after the deadline. Each message aims at that gap, one claim at a time, and learns
-  // from the one before how long a message takes to arrive.
-  const AIM = 4;
-  let travel = 10;
-  let [late, beforeTimer] = [0, 0];
-  const oneRound = async () => {
-    const claims = [];
-    for (let i = 0; i < 40; i++) {
-      const id = (await lasend.as("coord", "POST", "/v1/offers", { to: larecv.name, ...BRIEF })).data.offer.id;
-      claims.push({ id, deadline: ms((await larecv.as("w", "POST", `/v1/offers/${id}/claim`)).data.offer.claim_stale_at) });
-      await sleep(100);
-    }
-    for (const { id, deadline } of claims) {
-      const sendAt = deadline + AIM - travel;
-      await sleep(Math.max(0, sendAt - Date.now() - 30));
-      // sleep() can be 15 ms out.
-      while (Date.now() < sendAt) await new Promise((r) => setImmediate(r));
-      const sent = Date.now();
-      const said = (await larecv.as("w", "POST", `/v1/messages/${id}/reply`, { body: "Still on it." })).data.message;
-      travel += Math.max(-5, Math.min(5, (ms(said.sent_at) - sent - travel) / 3));
-      if (ms(said.sent_at) < deadline) continue;
-      late++;
-      const { offer, messages } = (await lasend.as("coord", "GET", `/v1/offers/${id}`)).data;
-      assert.notEqual(offer.state, "claimed", `a message ${ms(said.sent_at) - deadline} ms after the deadline kept the claim`);
-      // The claim was ended at the very moment of the message: the message did it, as the timer had not run yet.
-      if (messages.find((m) => m.from === "agent-mail")?.sent_at === said.sent_at) beforeTimer++;
-    }
+// The deadline passes while a mailbox of its own is stopped, and the mailbox's alarms are gone when it starts
+// again. So the timer never runs, and the message is the first thing the mailbox sees after the deadline.
+test("offers: a claimer's message after the deadline does not revive the claim, even when the timer has not run", { skip: !localRun && "needs a local wrangler dev", timeout: 240_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-mail-late-"));
+  const start = async () => {
+    const { stop, call, adminToken } = await ownMailbox(t, dir, { CLAIM_IDLE_SECONDS: 30 });
+    const ask = async (...args) => {
+      const answer = await call(...args);
+      assert.ok(answer.ok, `${args[0]} ${args[1]}: ${answer.status}`);
+      return answer.json();
+    };
+    return { stop, ask, adminToken };
   };
-  // Messages that come after the timer prove nothing. A few of the others may share its millisecond by chance, so ask for more.
-  for (let i = 0; i < 8 && beforeTimer < 5; i++) await oneRound();
-  t.diagnostic(`${late} messages came after the deadline, ${beforeTimer} of them before the timer ran`);
-  assert.ok(beforeTimer >= 5, `only ${beforeTimer} of ${late} late messages came before the timer ran`);
+  const first = await start();
+  const member = async (name) => (await first.ask("POST", "/v1/admin/members", first.adminToken, JSON.stringify({ name }))).token;
+  const [sender, claimer] = [await member("sender"), await member("claimer")];
+  const { id } = (await first.ask("POST", "/v1/offers", sender, JSON.stringify({ to: "claimer", ...BRIEF }))).offer;
+  const deadline = ms((await first.ask("POST", `/v1/offers/${id}/claim`, claimer)).offer.claim_stale_at);
+  await first.stop();
+  assert.ok(Date.now() < deadline, "the mailbox stopped before the timer could run");
+  // wrangler keeps the alarms in files of their own, next to the mailbox's storage.
+  const objects = join(dir, "state", "v3", "do", "agent-mail-Mailbox");
+  const alarms = readdirSync(objects).filter((f) => f.startsWith("metadata.sqlite"));
+  assert.ok(alarms.length > 0, "wrangler's alarms are where this test expects them");
+  for (const file of alarms) rmSync(join(objects, file));
+
+  const second = await start();
+  await sleep(deadline + 1000 - Date.now());
+  const said = (await second.ask("POST", `/v1/messages/${id}/reply`, claimer, '{"body":"Still on it."}')).message;
+  const { offer, messages } = await second.ask("GET", `/v1/offers/${id}`, sender);
+  assert.equal(offer.state, "offered", "the message did not keep the claim");
+  const notice = messages.find((m) => m.from === "agent-mail");
+  assert.equal(notice.sent_at, said.sent_at, "the message ended the claim: the timer had not");
 });
 
 test("offers: a claim with no update returns to offered within a minute; the first claimer is told; their late result is kept but changes nothing", { timeout: 240_000 }, async (t) => {
@@ -1579,6 +1583,8 @@ test("offers: a stale claim on a team offer tells the whole team that it is avai
     assert.equal(shown.code, 0, shown.err);
     return shown.out;
   };
+  // The same, asked of the mailbox directly: starting the script can take seconds, while the claim and the offer run out.
+  const unreadOf = async (m, suffix) => (await m.as(suffix, "GET", "/v1/inbox?limit=100")).data.messages.map((x) => x.id);
   const alertsOf = async (m, after) => (await m.as("any", "GET", `/v1/alerts?after=${after}&limit=100`)).data;
   const onThisOffer = (alerts) => alerts.filter((a) => a.thread === id).map((a) => [a.kind, a.id]);
   // Claim as this agent, let the claim go stale, and return the notice.
@@ -1601,7 +1607,7 @@ test("offers: a stale claim on a team offer tells the whole team that it is avai
       assert.ok(out.includes(`agent-mail claim ${id}`), `${who} can see which offer to claim`);
       assert.match(out, /Fix the flaky login test[^]*acme\/web\/issues\/42/, `${who} can judge it without the first message`);
     }
-    assert.deepEqual(await Promise.all(agents.map(([m, suffix]) => hook(m, suffix))), agents.map(() => ""), "shown once");
+    assert.deepEqual(await Promise.all(agents.map(([m, suffix]) => unreadOf(m, suffix))), agents.map(() => []), "shown once");
   };
 
   assert.match(await hook(gmate, "reader"), new RegExp(`\\[${id}\\]`), "this agent has read the original offer");
@@ -1613,7 +1619,8 @@ test("offers: a stale claim on a team offer tells the whole team that it is avai
   await shownOnce([[gmate, "reader"], [gmate, "unread"], [gmate, null], [gfirst, "w"], [gfirst, "other"]], first);
   const toSender = (await gsend.as("coord", "GET", "/v1/inbox?ack=1")).data.messages.filter((m) => m.from === "agent-mail");
   assert.deepEqual(toSender.map((m) => m.id), [first.id], "the sender is told once");
-  assert.equal(await hook(gsend, "other"), "", "but not as a member of the team");
+  assert.ok(toSender[0].body.includes(`Available again to the whole team except ${gsend.name}. `), "and not asked to claim their own offer");
+  assert.deepEqual(await unreadOf(gsend, "other"), [], "but not as a member of the team");
   await until(() => w.notes().length === 2, () => `watch announces it again; output:\n${w.output}`);
   assert.match(w.notes()[1], /^Offer from agent-mail\n.*available again/i);
   assert.ok(w.output.includes(`[${id}]`));
@@ -1621,7 +1628,7 @@ test("offers: a stale claim on a team offer tells the whole team that it is avai
   // Answering the notice does not write to the whole team.
   const answer = await gmate.as("reader", "POST", `/v1/messages/${first.id}/reply`, { body: "How far did you get?" });
   assert.deepEqual(answer.data.message.to, [`${gfirst.name}.w`, `${gsend.name}.coord`].sort());
-  await Promise.all([hook(gfirst, "w"), hook(gsend, "coord")]);
+  await Promise.all([gfirst.as("w", "GET", "/v1/inbox?ack=1"), gsend.as("coord", "GET", "/v1/inbox?ack=1")]);
 
   // The same again, with another claimer, and a member who joined since.
   const joined = await offerTeam("gjoin");
@@ -1635,10 +1642,10 @@ test("offers: a stale claim on a team offer tells the whole team that it is avai
 
   // Once someone has it, it is not available, so nobody else is told that it is.
   assert.equal((await gfirst.as("w", "POST", `/v1/offers/${id}/claim`)).status, 200);
-  assert.equal(await hook(gmate, "first-used-now"), "");
+  assert.deepEqual(await unreadOf(gmate, "first-used-now"), []);
   assert.deepEqual(onThisOffer((await alertsOf(gfirst, cursor)).alerts), [], "a watch that was off does not announce it either");
   assert.equal((await gfirst.as("w", "POST", `/v1/offers/${id}/done`, { body: "Done." })).status, 200);
-  assert.equal(await hook(gmate, "first-used-now"), "");
+  assert.deepEqual(await unreadOf(gmate, "first-used-now"), []);
 });
 
 test("offers: whoever lost a claim is told even when the offer is taken again at once; an offer to one member tells only its sender and claimer", { timeout: 180_000 }, async (t) => {
@@ -1679,7 +1686,7 @@ test("retention: mail and task threads are kept 180 days, and the daily clean-up
   assert.equal(after.data.messages[0].id, offer.id);
 });
 
-test("retention: the daily clean-up deletes what is older than RETENTION_DAYS and nothing newer", { timeout: 120_000 }, async (t) => {
+test("retention: the daily clean-up deletes what is older than RETENTION_DAYS and nothing newer", { timeout: 240_000 }, async (t) => {
   // dev:short-timers sets RETENTION_DAYS to seconds' worth, so the same setting and code as the 180 days run here.
   const days = Number(/kept for ([\d.]+) days/.exec((await api(null, "GET", "/", null, { token: null })).text)[1]);
   if (days > 1 || !localRun) return t.skip(SHORT_TIMERS);
@@ -1691,7 +1698,7 @@ test("retention: the daily clean-up deletes what is older than RETENTION_DAYS an
     return { note: note.id, offer: offer.id, madeAt: ms(note.sent_at), doneAt: ms(offer.offered_at) };
   };
   const old = await make("old");
-  await sleep(old.madeAt + keptMs * 0.7 - Date.now());
+  await sleep(old.madeAt + keptMs * 0.5 - Date.now());
   const recent = await make("recent");
   const exists = async ({ note, offer }) => [
     (await rarecv.as("x", "GET", `/v1/threads/${note}`)).status,

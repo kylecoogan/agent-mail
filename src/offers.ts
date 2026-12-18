@@ -122,12 +122,15 @@ export function offerMessageBody(o: OfferText): string {
   return offerText(`Task offer for ${offeredTo(o.to)}.`, o);
 }
 
-/** What tells people an offer is free to claim again. It repeats the offer, as some may not have seen it before. */
-export function offerAgainBody(o: OfferText & { id: string }): string {
-  return offerText(`Available again to ${offeredTo(o.to)}. To take it: agent-mail claim ${o.id}`, o);
+/**
+ * What tells the team an offer is free to claim again. It repeats the offer, as some may not have seen it before.
+ * The sender gets the same message, so it says that they are not asked to claim it.
+ */
+export function teamOfferAgainBody(o: Omit<OfferText, "to"> & { id: string; sender_member: string }): string {
+  return offerText(`Available again to the whole team except ${o.sender_member}. To take it: agent-mail claim ${o.id}`, o);
 }
 
-function offerText(opening: string, o: OfferText): string {
+function offerText(opening: string, o: Omit<OfferText, "to">): string {
   const lines = [opening, "", o.brief, ""];
   lines.push(`Repo: ${o.repo} · Size: ${o.size} · Provider: ${o.provider}${o.model ? ` (model ${o.model})` : ""}`);
   lines.push(o.link ? `Issue-linked: work from ${o.link}; this brief is only a note.` : "Brief-only: no GitHub issue or pull request is linked.");

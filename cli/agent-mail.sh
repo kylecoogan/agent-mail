@@ -777,6 +777,7 @@ function killAll() {
   }
   console.error("agent-mail: a program that ran over its time limit could not be ended");
 }
+
 child.on("error", () => process.exit(127));
 child.on("exit", (code) => process.exit(code ?? 1));
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => { killAll(); process.exit(1); });
