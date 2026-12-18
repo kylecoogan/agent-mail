@@ -11,8 +11,10 @@ import {
   recipients,
   renderAgents,
   renderInbox,
+  renderMessage,
   renderSent,
   renderThread,
+  retentionDays,
   subjectText,
   truthy,
   unwrap,
@@ -20,6 +22,7 @@ import {
 } from "./core";
 import { helpText } from "./help";
 import { handleMcp } from "./mcp";
+import { offerInput, offerStateFilter, renderOffer, renderOffers, resultText } from "./offers";
 
 export { Mailbox } from "./mailbox";
 
@@ -145,6 +148,53 @@ async function handleApi(request: Request, env: Env, url: URL, asText: boolean):
     });
   }
 
+  if (route === "POST /v1/offers") {
+    const params = await readParams(request);
+    const result = unwrap(await box.createOffer(me, offerInput(params)));
+    return respond(
+      asText,
+      `Offered ${result.offer.id} to ${result.offer.to === "team" ? "the whole team" : result.offer.to}; it expires unclaimed ${result.offer.expires_at}.`,
+      { offer: result.offer, message: result.message },
+      201,
+    );
+  }
+
+  if (route === "GET /v1/offers") {
+    const filter = offerStateFilter(url.searchParams.get("state"));
+    const result = unwrap(await box.listOffers(me, filter, limitNumber(url.searchParams.get("limit"))));
+    return respond(asText, renderOffers(me, result.offers, filter), { agent: me, offers: result.offers });
+  }
+
+  if ((match = /^POST \/v1\/offers\/([^/]+)\/claim$/.exec(route))) {
+    const result = unwrap(await box.claimOffer(me, messageId(match[1])));
+    const o = result.offer;
+    return respond(
+      asText,
+      `You claimed ${o.id}. Post updates and the result on its thread; with no message from you by ${o.claim_stale_at} it returns to offered.`,
+      { offer: o, message: result.message },
+    );
+  }
+
+  if ((match = /^POST \/v1\/offers\/([^/]+)\/(done|decline)$/.exec(route))) {
+    const outcome = match[2] === "done" ? "done" : "declined";
+    const body = resultText((await readParams(request)).body, outcome === "done" ? "result" : "reason");
+    const result = unwrap(await box.finishOffer(me, messageId(match[1]), outcome, body));
+    const o = result.offer;
+    const text = result.state_changed
+      ? `Offer ${o.id} is ${o.state}; ${result.message.to.join(", ")} will see it on the thread.`
+      : `Kept your message on ${o.id}'s thread; the offer stays ${o.state}.`;
+    return respond(asText, text, { offer: o, message: result.message, state_changed: result.state_changed });
+  }
+
+  if ((match = /^GET \/v1\/offers\/([^/]+)$/.exec(route))) {
+    const result = unwrap(await box.getOffer(me, messageId(match[1])));
+    return respond(
+      asText,
+      renderOffer(result.offer, result.messages, (m) => renderMessage(m, me)) + `\n\n${REPLY_HINT}`,
+      { offer: result.offer, messages: result.messages },
+    );
+  }
+
   if (route === "GET /v1/agents") {
     const result = unwrap(await box.agents(me));
     return respond(asText, renderAgents(me, result.agents), { agent: me, agents: result.agents });
@@ -173,7 +223,7 @@ export default {
       if (url.pathname.startsWith("/v1/")) return await handleApi(request, env, url, asText);
       if (request.method === "GET" || request.method === "HEAD") {
         const plain = { "content-type": "text/plain; charset=utf-8" };
-        if (url.pathname === "/") return new Response(helpText(url.origin), { headers: plain });
+        if (url.pathname === "/") return new Response(helpText(url.origin, retentionDays(env)), { headers: plain });
         if (url.pathname === "/healthz") return new Response("ok\n", { headers: plain });
         if (url.pathname === "/cli") return new Response(CLI_SCRIPT, { headers: plain });
       }
@@ -190,8 +240,7 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
-    const days = Number(env.RETENTION_DAYS ?? "30");
-    const result = await mailbox(env).purge(Number.isFinite(days) && days > 0 ? days : 30);
+    const result = await mailbox(env).purge(retentionDays(env));
     console.log(`purge: ${JSON.stringify(result)}`);
   },
 } satisfies ExportedHandler<Env>;

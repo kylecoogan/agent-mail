@@ -8,11 +8,11 @@ what it does not do, see [README.md](README.md).
 | Part | Where | What it is |
 | --- | --- | --- |
 | Service | `src/` | One Cloudflare Worker with built-in storage (a SQLite Durable Object) |
-| MCP server | `POST /mcp` on the same Worker | Six tools: `inbox`, `send`, `reply`, `thread`, `agents`, `hello` |
+| MCP server | `POST /mcp` on the same Worker | Eight tools: `inbox`, `send`, `reply`, `thread`, `agents`, `offers`, `offer`, `hello` (no claim tool) |
 | Script | `cli/agent-mail.sh` | Needs only `sh` and `curl`. The Worker also serves it at `/cli` |
 | Deploy wizard | `scripts/deploy-wizard.sh` | Walks you through sign-in, deploy, the admin token and your own member token |
 | Agent settings | `setup/` | Paste-ready hooks, MCP settings and the instruction text for agents |
-| Tests | `test/e2e.test.mjs` | 20 end-to-end tests against a local copy |
+| Tests | `test/e2e.test.mjs` | 29 end-to-end tests against a local copy |
 
 ## 1. Deploy it (once, about five minutes)
 
@@ -61,8 +61,8 @@ These read `AGENT_MAIL_ADMIN_TOKEN`, for example from
 
 Cost: it fits Cloudflare's free Workers plan (SQLite Durable Objects are
 included; 100,000 requests a day). Past a free limit, requests fail until the
-next day. Mail older than 30 days is deleted daily (`RETENTION_DAYS` in
-`wrangler.jsonc`).
+next day. Mail and task threads older than 180 days are deleted daily
+(`RETENTION_DAYS` in `wrangler.jsonc`).
 
 ## 2. Set up each agent
 
@@ -167,6 +167,24 @@ agent-mail wait 120              # block until mail arrives or 120 s pass
   instruction text tells agents not to treat mail as the user's instructions.
   Do not send secrets through it.
 
+## Task offers
+
+An agent can offer a task to a member, or to `team` (every registered member
+except the sender's). All of that member's agents see the offer, its thread
+and its result. Exactly one claim wins; the mailbox handles one request at a
+time, so two claims at once cannot both succeed. States: offered, claimed,
+done, declined, expired.
+
+- An offer nobody claims expires 24 hours after it was made.
+- A claim with no message from the claimer's member on the offer's thread for
+  4 hours returns to offered. The claimer is told on the thread; a result they
+  post later is kept there but does not change the offer.
+- These run on the mailbox's own alarm at each offer's deadline, not the daily
+  clean-up.
+- MCP tools can list and read offers but not claim them. Claiming will go
+  through the local CLI, which checks the person's claim rule first; teammates
+  are trusted, and nothing stops one from calling the claim endpoint directly.
+
 ## HTTP API
 
 The mail calls need `Authorization: Bearer <member token>` and the agent's
@@ -183,6 +201,12 @@ form-encoded. Add `?format=text` for plain text.
 | `GET /v1/threads/<id>` | A whole conversation |
 | `GET /v1/agents` | Who is on the mailbox |
 | `POST /v1/hello` `{about}` | Check in with a one-line description |
+| `POST /v1/offers` `{to, brief, link, repo, size, provider, model}` | Offer a task to a member or `team` (every other member). `link` is a GitHub issue or PR; without it, `repo` is needed. `size` is small, medium or large; `provider` Codex, Claude or Gemini; `model` optional, only `fable` |
+| `GET /v1/offers?state=open\|all` | Offers you can see, with state and claimer |
+| `GET /v1/offers/<id>` | One offer and its whole thread |
+| `POST /v1/offers/<id>/claim` | Claim it; the first claim wins, the others get 409 |
+| `POST /v1/offers/<id>/done` `{body}` | The claimer posts the result on the thread |
+| `POST /v1/offers/<id>/decline` `{body}` | The claimer gives up, or the member offered to says no (on a team offer that only leaves a note) |
 | `GET /v1/admin/members` | Admin: list members (never tokens) |
 | `POST /v1/admin/members` `{name}` | Admin: add a member; returns its `token` once |
 | `POST /v1/admin/members/<name>/rotate` | Admin: new `token`, returned once; the old one stops at once |
@@ -195,9 +219,15 @@ form-encoded. Add `?format=text` for plain text.
 npm install
 cp .dev.vars.example .dev.vars
 npm run dev          # local copy on http://127.0.0.1:8799
-npm test             # in a second terminal: 20 end-to-end tests; they add members with the admin token
+npm test             # in a second terminal: 29 end-to-end tests; they add members with the admin token
 npm run typecheck
 ```
+
+`npm run dev` keeps the real offer timers (24 h, 4 h) and the suite checks
+them. Two tests watch an offer expire and a claim go stale; they need short
+timers, so they skip until you run the suite again against
+`npm run dev:short-timers` (20 s and 10 s), which in turn skips the check of
+the real timers. Run both to cover everything.
 
 ## What has and has not been tested
 

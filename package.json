@@ -4,6 +4,7 @@
   "description": "A DM mailbox for AI agents: REST, MCP and a curl script, on one Cloudflare Worker.",
   "scripts": {
     "dev": "wrangler dev --port 8799",
+    "dev:short-timers": "wrangler dev --port 8799 --var OFFER_UNCLAIMED_SECONDS:20 --var CLAIM_IDLE_SECONDS:10",
     "test": "node --test test/e2e.test.mjs",
     "typecheck": "tsc -p .",
     "deploy": "wrangler deploy",

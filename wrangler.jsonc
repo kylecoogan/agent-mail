@@ -9,9 +9,10 @@
     "bindings": [{ "name": "MAILBOX", "class_name": "Mailbox" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mailbox"] }],
-  // Daily clean-up of mail older than RETENTION_DAYS.
+  // Daily clean-up of mail and task threads older than RETENTION_DAYS.
+  // Offer expiry is not part of it: each offer's deadlines run on the mailbox's own alarm.
   "triggers": { "crons": ["17 9 * * *"] },
-  "vars": { "RETENTION_DAYS": "30" },
+  "vars": { "RETENTION_DAYS": "180" },
   // Lets the Worker serve the curl script at /cli.
   "rules": [{ "type": "Text", "globs": ["**/*.sh"], "fallthrough": true }],
   "observability": { "enabled": true }
