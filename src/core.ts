@@ -1,4 +1,4 @@
-import type { AgentInfo, Mailbox, Message } from "./mailbox";
+import type { AgentInfo, Alert, Mailbox, Message } from "./mailbox";
 
 export interface Env {
   MAILBOX: DurableObjectNamespace<Mailbox>;
@@ -118,6 +118,14 @@ export function limitNumber(raw: unknown): number {
   return Math.min(n, MAX_LIMIT);
 }
 
+/** Where an alerts call starts: the cursor the last one returned, or null to start from now. */
+export function alertCursor(raw: unknown): number | null {
+  if (raw == null || raw === "") return null;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) throw new HttpError(400, "`after` must be a cursor from an earlier call.");
+  return n;
+}
+
 export function truthy(raw: unknown): boolean {
   return raw === true || raw === "1" || raw === "true" || raw === "yes";
 }
@@ -158,6 +166,13 @@ export function renderInbox(
   if (unreadLeft > 0) tail.push(`${unreadLeft} more unread; check the inbox again.`);
   parts.push(tail.join(" "));
   return parts.join("\n\n");
+}
+
+/** One tab-separated line per alert, for the script: kind, id, from, to, subject. */
+export function renderAlerts(alerts: Alert[]): string {
+  // Subjects are other people's text: control and text-direction characters could forge a line or a terminal command.
+  const clean = (text: string): string => text.replace(/[\p{Cc}\u2028\u2029\u202a-\u202e\u2066-\u2069]+/gu, " ");
+  return alerts.map((a) => [a.kind, a.id, a.from, a.to.join(","), clean(a.subject)].join("\t")).join("\n");
 }
 
 export function renderThread(me: string, thread: string, messages: Message[], replyHint: string): string {
