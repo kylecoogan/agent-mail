@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -753,15 +753,15 @@ async function until(check, what, timeoutMs = 120_000) {
     if (value) return value;
     await new Promise((r) => setTimeout(r, 100));
   }
-  assert.fail(`timed out waiting for ${what}`);
+  assert.fail(`timed out waiting for ${typeof what === "function" ? what() : what}`);
 }
 
 // Everything one person's machine has: a settings folder, a stub notifier, a wake endpoint, and a proxy to the mailbox.
-async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, notifierExit = 0 } = {}) {
+async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, notifierEnd = "exit 0" } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agent-mail-watch-"));
   const notified = join(dir, "notified").replaceAll("\\", "/");
   const notifier = join(dir, "notifier.sh").replaceAll("\\", "/");
-  writeFileSync(notifier, `#!/bin/sh\n{ cat; printf '\\036'; } >>'${notified}'\nexit ${notifierExit}\n`, { mode: 0o755 });
+  writeFileSync(notifier, `#!/bin/sh\n{ cat; printf '\\036'; } >>'${notified}'\n${notifierEnd}\n`, { mode: 0o755 });
 
   const w = { dir, wakes: [], requests: [], wakeStatus: 204, mailboxDown: false, output: "", child: null };
   const wake = await listen((request, response) => {
@@ -786,6 +786,7 @@ async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, n
     w.output = "";
     // The shell prints its own process id first: on Windows that differs from the one node sees, and stopping needs it.
     w.child = spawn(shell, ["-c", 'echo "pid:$$"; exec "$0" "$1" watch', shell, CLI], {
+      cwd: dir,
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         PATH: process.env.PATH,
@@ -815,7 +816,7 @@ async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, n
   // Wait until it has asked the mailbox, and got its answer, `count` more times.
   w.polls = async (count) => {
     const target = w.requests.length + count + 1;
-    await until(() => w.requests.length >= target || w.child.exitCode !== null, `${count} more polls; output so far:\n${w.output}`);
+    await until(() => w.requests.length >= target || w.child.exitCode !== null, () => `${count} more polls; output so far:\n${w.output}`);
     assert.equal(w.child.exitCode, null, `watch is still running; output:\n${w.output}`);
   };
   w.notes = () => (existsSync(notified) ? readFileSync(notified, "utf8").split("\x1e").slice(0, -1) : []);
@@ -834,7 +835,7 @@ test("watch: a new offer gives exactly one notification and one wake call; the w
   const { wsend, wrecv } = await offerTeam("wsend", "wrecv");
   const w = await watcher(t, wrecv);
   const id = (await wsend.as("coord", "POST", "/v1/offers", { to: wrecv.name, ...BRIEF })).data.offer.id;
-  await until(() => w.notes().length > 0 && w.wakes.length > 0, `the notification and wake call; output:\n${w.output}`);
+  await until(() => w.notes().length > 0 && w.wakes.length > 0, () => `the notification and wake call; output:\n${w.output}`);
   await w.polls(3);
 
   assert.equal(w.notes().length, 1, "one notification across several polls");
@@ -865,14 +866,14 @@ test("watch: replies to any of the member's agents and team offers are announced
 
   // The reply goes to the coordinator's inbox; watch runs as the laptop agent.
   const reply = (await vsend.as("x", "POST", `/v1/messages/${asked}/reply`, { body: "I do." })).data.message;
-  await until(() => w.notes().length > 0 && w.wakes.length > 0, `the reply's notification; output:\n${w.output}`);
+  await until(() => w.notes().length > 0 && w.wakes.length > 0, () => `the reply's notification; output:\n${w.output}`);
   await w.polls(2);
   assert.equal(w.notes().length, 1, w.notes().join("\n"));
   assert.match(w.notes()[0], new RegExp(`Reply from ${vsend.name}\\.x to ${vrecv.name}\\.coordinator\nWho has the api repo\\?`));
   assert.deepEqual(w.wakes.map((r) => JSON.parse(r.body)), [{ event: "agent-mail", offers: 0, replies: 1, ids: [reply.id] }]);
 
   const team = (await vsend.as("x", "POST", "/v1/offers", { to: "team", ...BRIEF })).data.offer.id;
-  await until(() => w.notes().length > 1 && w.wakes.length > 1, `the team offer's notification; output:\n${w.output}`);
+  await until(() => w.notes().length > 1 && w.wakes.length > 1, () => `the team offer's notification; output:\n${w.output}`);
   assert.match(w.notes()[1], new RegExp(`Offer from ${vsend.name}\\.x`));
   assert.deepEqual(JSON.parse(w.wakes[1].body).ids, [team]);
 
@@ -883,7 +884,7 @@ test("watch: replies to any of the member's agents and team offers are announced
   for (let i = 1; i <= 5; i++) ids.push((await vsend.as("x", "POST", "/v1/offers", { to: vrecv.name, ...BRIEF, brief: `Task ${i}` })).data.offer.id);
   ids.push((await vsend.as("x", "POST", `/v1/messages/${asked}/reply`, { body: "Still do." })).data.message.id);
   w.mailboxDown = false;
-  await until(() => w.notes().length > 2 && w.wakes.length > 2, `the batch's notification; output:\n${w.output}`);
+  await until(() => w.notes().length > 2 && w.wakes.length > 2, () => `the batch's notification; output:\n${w.output}`);
   await w.polls(2);
   assert.equal(w.notes().length, 3, "one notification for the batch");
   assert.match(w.notes()[2], /^5 offers, 1 reply\n/);
@@ -897,6 +898,91 @@ test("watch: replies to any of the member's agents and team offers are announced
   // Watching does not make its agent look active.
   const seen = (await vrecv.as("coordinator", "GET", "/v1/agents")).data.agents.map((a) => a.name);
   assert.ok(!seen.includes(`${vrecv.name}.laptop`), "watch does not check its agent in");
+});
+test("watch: a failing or stuck notifier or wake URL neither stops it nor repeats; old mail is not announced on the first start; a restart announces what it missed, once", { timeout: 900_000 }, async (t) => {
+  const { fsend, frecv } = await offerTeam("fsend", "frecv");
+  const offer = async (brief) => (await fsend.as("x", "POST", "/v1/offers", { to: frecv.name, ...BRIEF, brief })).data.offer.id;
+  await offer("From before the first start");
+  // The notifier records the notification, then hangs for a while and fails; the wake URL answers with an error.
+  const w = await watcher(t, frecv, { shell: "dash", notifierEnd: "sleep 10; exit 1" });
+  w.wakeStatus = 500;
+  await w.polls(1);
+  assert.deepEqual(w.notes(), [], "mail from before the first start is left alone");
+  assert.match(w.output, /agent-mail offers/, "it says where to see earlier offers");
+
+  await offer("First");
+  await until(() => w.notes().length > 0 && w.wakes.length > 0, () => `the first notification; output:\n${w.output}`);
+  await until(() => /wake URL/.test(w.output) && /notification/.test(w.output), () => `both failures to be reported; output:\n${w.output}`);
+  await w.polls(2);
+  assert.equal(w.notes().length, 1, "a failed notification is not repeated");
+  assert.equal(w.wakes.length, 1, "a failed wake call is not repeated");
+  assert.ok(!w.output.includes(w.wakeSecret), "the wake URL is not printed");
+
+  await w.stop();
+  const missed = await offer("While stopped");
+  w.start();
+  await until(() => w.notes().length > 1 && w.wakes.length > 1, () => `the missed offer's notification; output:\n${w.output}`);
+  await w.stop();
+  w.start();
+  await w.polls(2);
+  assert.equal(w.notes().length, 2, "the missed offer is announced once, not again after another restart");
+  assert.match(w.notes()[1], /While stopped/);
+  assert.deepEqual(w.wakes.slice(1).map((r) => JSON.parse(r.body).ids), [[missed]]);
+});
+test("watch: hostile mail text reaches every notifier as plain text and runs nothing", { timeout: 600_000 }, async (t) => {
+  const { hsend, hwin, hmac, hlinux, hcustom } = await offerTeam("hsend", "hwin", "hmac", "hlinux", "hcustom");
+  // Stand-ins for the programs each system has, which record their arguments and stdin; `uname` picks the system.
+  const onSystem = (tool, system) => {
+    const bin = mkdtempSync(join(tmpdir(), "agent-mail-bin-"));
+    const log = join(bin, "log").replaceAll("\\", "/");
+    writeFileSync(join(bin, "uname"), `#!/bin/sh\necho ${system}\n`, { mode: 0o755 });
+    writeFileSync(join(bin, tool), `#!/bin/sh\n{ printf '%s\\037' "$@"; cat; } >'${log}.part'\nmv '${log}.part' '${log}'\n`, { mode: 0o755 });
+    return {
+      env: { AGENT_MAIL_NOTIFIER: "", PATH: bin + delimiter + process.env.PATH },
+      call: () => {
+        if (!existsSync(log)) return null;
+        const parts = readFileSync(log, "utf8").split("\x1f");
+        return { args: parts.slice(0, -1), stdin: parts.at(-1) };
+      },
+    };
+  };
+  const win = onSystem("powershell.exe", "MINGW64_NT-10.0-26200");
+  const mac = onSystem("osascript", "Darwin");
+  const linux = onSystem("notify-send", "Linux");
+  const watchers = await Promise.all([
+    watcher(t, hwin, { shell: "bash", env: win.env }),
+    watcher(t, hmac, { shell: "dash", env: mac.env }),
+    watcher(t, hlinux, { env: linux.env }),
+    watcher(t, hcustom),
+  ]);
+
+  const hostile = `"; touch pwn1; $(touch pwn2) \`touch pwn3\` ' & (do shell script "touch pwn4") \\n <b>x</b> %PATH%`;
+  await hsend.as("x", "POST", "/v1/offers", { to: "team", ...BRIEF, brief: `${hostile} \u001b[31m\u202eend` });
+  const custom = watchers[3];
+  await until(() => win.call() && mac.call() && linux.call() && custom.notes().length > 0, () => `all four notifications; output:\n${watchers.map((w) => w.output).join("\n")}`);
+  await until(() => watchers.every((w) => w.wakes.length > 0), "all four wake calls");
+
+  const title = `Offer from ${hsend.name}.x`;
+  // Each control character became a space.
+  const text = `Task offer: ${hostile}  [31m end`;
+  assert.equal(custom.notes()[0], `${title}\n${text}\n`);
+  // Windows: the text is on stdin, and the command is the same whatever the mail says.
+  assert.equal(win.call().stdin, `${title}\n${text}\n`);
+  assert.doesNotMatch(win.call().args.join("\n"), /pwn|Offer from/);
+  // macOS: the title and text are arguments to a fixed script.
+  assert.deepEqual(mac.call().args.slice(-2), [title, text]);
+  assert.doesNotMatch(mac.call().args.slice(0, -2).join("\n"), /pwn|Offer from/);
+  // Linux: the same, after `--`; notify-send reads backslash escapes and markup in the text, so those are escaped.
+  assert.deepEqual(linux.call().args.slice(-3), [
+    "--",
+    title,
+    text.replaceAll("\\", "\\\\").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
+  ]);
+  for (const w of watchers) {
+    assert.deepEqual(readdirSync(w.dir).filter((f) => f.startsWith("pwn")), [], "nothing in the mail ran");
+    assert.ok(!/[\x1b\u202e]/.test(w.output), "no control characters reach the terminal");
+    assert.ok(!w.wakes[0].body.includes("pwn"), "the wake call carries no mail text");
+  }
 });
 // ---------- offer timers ----------
 // The deployed timers are 24 h (unclaimed) and 4 h (claim with no update). `npm run dev` keeps them, and

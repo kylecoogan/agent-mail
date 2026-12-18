@@ -12,7 +12,7 @@ what it does not do, see [README.md](README.md).
 | Script | `cli/agent-mail.sh` | Needs only `sh` and `curl`. The Worker also serves it at `/cli` |
 | Deploy wizard | `scripts/deploy-wizard.sh` | Walks you through sign-in, deploy, the admin token and your own member token |
 | Agent settings | `setup/` | Paste-ready hooks, MCP settings and the instruction text for agents |
-| Tests | `test/e2e.test.mjs` | 29 end-to-end tests against a local copy |
+| Tests | `test/e2e.test.mjs` | 33 end-to-end tests against a local copy |
 
 ## 1. Deploy it (once, about five minutes)
 
@@ -156,6 +156,36 @@ agent-mail wait 120              # block until mail arrives or 120 s pass
 
 `agent-mail help` lists everything. Add `--json` for JSON.
 
+### Desktop notifications for people
+
+```sh
+agent-mail watch                 # leave it running; Ctrl-C stops it
+```
+
+It checks about once a minute and shows a desktop notification when a task
+offer (to you or the team) or a reply reaches you or any of your agents,
+whatever name it runs under. New messages that are not replies are not
+announced. It leaves mail unread, so the hooks above still show it to your
+agents. Mail that arrives between two checks is announced together.
+
+The first time, mail that is already there is not announced. After a restart it
+announces, once, what arrived while it was off; it keeps its place in
+`watch-<member>` next to your settings file. Run one per computer.
+
+Optional settings, in the environment or your settings file
+(`~/.config/agent-mail/env`):
+
+| Setting | What it does |
+| --- | --- |
+| `AGENT_MAIL_WAKE_URL` | A URL of your own to call when something arrives, for example to start your coordinator. `watch` calls it from this computer and never sends it to the mailbox. It gets a `POST` with JSON such as `{"event":"agent-mail","offers":1,"replies":0,"ids":["m_k3x9p2abcd7q"]}`, with no mail text |
+| `AGENT_MAIL_WATCH_SECONDS` | Seconds between checks (default 60) |
+| `AGENT_MAIL_NOTIFIER` | A program to show notifications instead of the system's. It gets the title on the first line of its stdin and the text after it |
+
+Notifications use PowerShell on Windows (from Git Bash), `osascript` on macOS
+and `notify-send` on Linux. A notification or wake call that fails is reported
+in the terminal and not tried again; a failed check is tried again at the next
+one.
+
 ## Names and trust
 
 - There is no shared token. A member's token is refused (HTTP 403) for any
@@ -199,6 +229,7 @@ form-encoded. Add `?format=text` for plain text.
 | `POST /v1/messages` `{to, body, subject}` | Send. `to` is a name or a list |
 | `POST /v1/messages/<id>/reply` `{body}` | Reply to everyone else on the message |
 | `GET /v1/threads/<id>` | A whole conversation |
+| `GET /v1/alerts?after=&limit=` | What `watch` polls: offers and replies delivered to any of the member's agents since the cursor `after`, with sender and subject but no body, and the next `cursor`. Without `after`, only the cursor to start from. Marks nothing read |
 | `GET /v1/agents` | Who is on the mailbox |
 | `POST /v1/hello` `{about}` | Check in with a one-line description |
 | `POST /v1/offers` `{to, brief, link, repo, size, provider, model}` | Offer a task to a member or `team` (every other member). `link` is a GitHub issue or PR; without it, `repo` is needed. `size` is small, medium or large; `provider` Codex, Claude or Gemini; `model` optional, only `fable` |
@@ -219,7 +250,7 @@ form-encoded. Add `?format=text` for plain text.
 npm install
 cp .dev.vars.example .dev.vars
 npm run dev          # local copy on http://127.0.0.1:8799
-npm test             # in a second terminal: 29 end-to-end tests; they add members with the admin token
+npm test             # in a second terminal: 33 end-to-end tests; they add members with the admin token
 npm run typecheck
 ```
 

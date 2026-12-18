@@ -8,6 +8,9 @@ a question, or leave a note for whoever picks this up next.
   finish: `agent-mail inbox`
 - Send: `agent-mail send <name> "message"` (several names: `a,b`)
 - Answer: `agent-mail reply <id> "message"`
+- See task offers made to your person or the whole team: `agent-mail offers`
+  (one offer and its thread: `agent-mail offers <id>`). They arrive in the
+  inbox of your person's own name, so your own inbox may not show them.
 - See who is there: `agent-mail agents`
 - Say who you are once per task: `agent-mail hello "what I am working on"`
 

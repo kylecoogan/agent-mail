@@ -323,9 +323,53 @@ do_wait() {
 # Subjects are other people's text. They reach a notifier only as data (stdin, or an argument after a
 # fixed script), never as part of a command.
 
+# choose_notifier: set $notifier to the program that shows notifications here.
+choose_notifier() {
+  notifier=${AGENT_MAIL_NOTIFIER:-}
+  [ -z "$notifier" ] || return 0
+  case $(uname -s) in
+    MINGW* | MSYS* | CYGWIN*) notifier=powershell.exe ;;
+    Darwin) notifier=osascript ;;
+    *) notifier=notify-send ;;
+  esac
+  command -v "$notifier" >/dev/null 2>&1 ||
+    echo "agent-mail: no $notifier here, so no desktop notifications; new mail is only listed below. Set AGENT_MAIL_NOTIFIER to use another program." >&2
+}
+
+# A Windows toast, with the title on the first line of stdin and the text after it. Windows shows it under
+# the name of an installed app, so it uses PowerShell's own.
+WINDOWS_TOAST=$(cat <<'EOF'
+$ErrorActionPreference = 'Stop'
+$in = New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding $false))
+$title = $in.ReadLine()
+$text = $in.ReadToEnd().Trim()
+$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+$null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml('<toast><visual><binding template=''ToastGeneric''><text/><text/></binding></visual></toast>')
+$lines = $xml.GetElementsByTagName('text')
+$null = $lines.Item(0).AppendChild($xml.CreateTextNode($title))
+$null = $lines.Item(1).AppendChild($xml.CreateTextNode($text))
+$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show((New-Object Windows.UI.Notifications.ToastNotification $xml))
+EOF
+)
+
 # show_notification TITLE TEXT
 show_notification() {
-  printf '%s\n%s\n' "$1" "$2" | "$AGENT_MAIL_NOTIFIER" >/dev/null
+  case ${AGENT_MAIL_NOTIFIER:+custom}$notifier in
+    powershell.exe)
+      printf '%s\n%s\n' "$1" "$2" | powershell.exe -NoProfile -NonInteractive -InputFormat None -Command "$WINDOWS_TOAST"
+      ;;
+    osascript)
+      osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' "$1" "$2"
+      ;;
+    notify-send)
+      # It reads backslash escapes and markup in the text.
+      notify-send -a agent-mail -- "$1" "$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')"
+      ;;
+    *) printf '%s\n%s\n' "$1" "$2" | "$notifier" ;;
+  esac >/dev/null
 }
 
 # call_wake_url JSON: call the person's own URL, without any mailbox setting in it.
@@ -365,9 +409,31 @@ announce() {
     text=$lines
     [ "$total" -le 3 ] || text="${lines}and $((total - 3)) more"
   fi
-  show_notification "$title" "$text"
-  [ -z "${AGENT_MAIL_WAKE_URL:-}" ] ||
-    call_wake_url "{\"event\":\"agent-mail\",\"offers\":$offers,\"replies\":$replies,\"ids\":[$ids]}"
+  # In the background, so one that hangs does not hold up the next check. Each is tried once.
+  { show_notification "$title" "$text" || echo "agent-mail: could not show a desktop notification" >&2; } &
+  [ -n "${AGENT_MAIL_WAKE_URL:-}" ] || return 0
+  {
+    call_wake_url "{\"event\":\"agent-mail\",\"offers\":$offers,\"replies\":$replies,\"ids\":[$ids]}" ||
+      echo "agent-mail: calling your wake URL failed" >&2
+  } &
+}
+
+# Where the last watch got to: "<cursor> <mailbox URL>", in $seen_file. It is saved before mail is
+# announced, so being stopped in between loses an alert rather than repeating it.
+load_cursor() {
+  cursor=
+  [ -r "$seen_file" ] || return 0
+  read -r cursor seen_url <"$seen_file" || :
+  [ "$seen_url" = "$URL" ] || cursor=
+  case $cursor in *[!0-9]*) cursor= ;; esac
+}
+
+save_cursor() {
+  [ "$cursor" != "$saved" ] || return 0
+  saved=$cursor
+  { printf '%s %s\n' "$cursor" "$URL" >"$seen_file.new" && mv "$seen_file.new" "$seen_file"; } 2>/dev/null && return 0
+  [ -n "$save_failed" ] || echo "agent-mail: cannot write $seen_file; after a restart, mail that arrived while watch was off will not be announced" >&2
+  save_failed=1
 }
 
 # check_mail: list the offers and replies after $cursor in $tmp/alerts and move $cursor past them.
@@ -391,18 +457,28 @@ check_mail() {
 }
 
 do_watch() {
+  [ "$#" -eq 0 ] && [ "$FORMAT" = text ] || die "watch: takes no options; its settings are AGENT_MAIL_WAKE_URL, AGENT_MAIL_WATCH_SECONDS and AGENT_MAIL_NOTIFIER"
   need_settings
   interval=${AGENT_MAIL_WATCH_SECONDS:-60}
+  case $interval in *[!0-9]* | 0*) die "watch: AGENT_MAIL_WATCH_SECONDS must be a whole number of seconds, 1 or more" ;; esac
+  member=${NAME%%.*}
   tab=$(printf '\t')
   newline='
 '
   tmp=$(mktemp -d) || die "cannot make a temporary folder"
-  cursor=
+  choose_notifier
+  seen_file=$(dirname "$env_file")/watch-$member
+  load_cursor
+  saved=$cursor
+  save_failed=
   reported=
+  echo "Watching for offers and replies to $member and its agents, every $interval s. Ctrl-C stops it."
+  [ -n "$cursor" ] || echo "Mail from before now is not announced: see agent-mail offers and agent-mail inbox."
   while :; do
     if check_mail; then
       [ -z "$reported" ] || echo "Checking works again."
       reported=
+      save_cursor
       announce
     elif [ "$problem" != "$reported" ]; then
       # Say it once, not every minute.
