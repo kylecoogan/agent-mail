@@ -9,10 +9,10 @@ what it does not do, see [README.md](README.md).
 | --- | --- | --- |
 | Service | `src/` | One Cloudflare Worker with built-in storage (a SQLite Durable Object) |
 | MCP server | `POST /mcp` on the same Worker | Eight tools: `inbox`, `send`, `reply`, `thread`, `agents`, `offers`, `offer`, `hello` (no claim tool) |
-| Script | `cli/agent-mail.sh` | Needs only `sh` and `curl`. The Worker also serves it at `/cli` |
+| Script | `cli/agent-mail.sh` | Needs only `sh` and `curl` (`claim` and `approve` also need `node`). The Worker also serves it at `/cli` |
 | Deploy wizard | `scripts/deploy-wizard.sh` | Walks you through sign-in, deploy, the admin token and your own member token |
 | Agent settings | `setup/` | Paste-ready hooks, MCP settings and the instruction text for agents |
-| Tests | `test/e2e.test.mjs` | 33 end-to-end tests against a local copy |
+| Tests | `test/e2e.test.mjs` | 43 end-to-end tests against a local copy |
 
 ## 1. Deploy it (once, about five minutes)
 
@@ -211,9 +211,70 @@ done, declined, expired.
   post later is kept there but does not change the offer.
 - These run on the mailbox's own alarm at each offer's deadline, not the daily
   clean-up.
-- MCP tools can list and read offers but not claim them. Claiming will go
-  through the local CLI, which checks the person's claim rule first; teammates
-  are trusted, and nothing stops one from calling the claim endpoint directly.
+- MCP tools can list and read offers but not claim them. Claiming goes through
+  `agent-mail claim`, which checks the person's claim rule first.
+
+### The claim rule
+
+`agent-mail claim <id>` decides from settings on the claiming person's own
+machine, in `~/.config/agent-mail/claim-rule.json` (or the file named in
+`AGENT_MAIL_CLAIM_RULE`). It needs `node`.
+
+```json
+{
+  "ask_first": false,
+  "teammates": ["sam", "alistair"],
+  "repos": {
+    "acme/web": { "claim_check": "cd ~/code/web && node scripts/claim-check.js \"$AGENT_MAIL_OFFER_NUMBER\"" },
+    "acme/api": {}
+  },
+  "require_pacer": true,
+  "pacer": "~/.local/bin/pacer"
+}
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `ask_first` | `false` | `true` asks you about every offer |
+| `teammates` | none | Members whose offers your agents may claim on their own |
+| `repos` | none | Repos they may claim work in, each with an optional `claim_check` |
+| `require_pacer` | `true` | Claim only when your Pacer says you take handoffs for the offer's provider |
+| `pacer` | found on `PATH` or in `~/.local/bin` | Path to the `pacer` command. On Windows, `C:/Users/you/.local/bin/pacer.cmd` works |
+
+An unknown setting or a wrong type stops the claim with an error. The checks
+run in this order:
+
+1. The offer's link must be in the repo the offer names; otherwise it is declined.
+2. With no rule file, with `ask_first`, or for a brief-only offer, it asks you.
+   Nothing is claimed or declined.
+3. The sender's member and the linked repo must be on your lists.
+4. Pacer: `pacer plan --json --mode autonomous --locked --provider <provider>`
+   (and `--model fable` when the offer asks for it) must answer `"handoff": true`.
+   If this machine has no usable Pacer report (exit code 3), it asks
+   `pacer plan` again with `--member <your member name>`, which uses the team's
+   numbers. An error or a missing `pacer` counts as no.
+5. The repo's `claim_check`, if set, must exit 0. It is your own shell command;
+   it gets `AGENT_MAIL_OFFER_ID`, `AGENT_MAIL_OFFER_REPO`, `AGENT_MAIL_OFFER_LINK`
+   and `AGENT_MAIL_OFFER_NUMBER` in its environment. With none set, the agent is
+   told to follow the repo's own written claiming rules before it starts.
+
+A no at step 3, 4 or 5 declines the offer, and the sender sees the reason. For
+step 5 that includes the first 4,000 bytes of the command's output, so do not
+let it print secrets.
+
+Exit codes: 0 claimed, 3 declined, 4 your person must decide, 1 the mailbox
+refused or the offer is no longer open, 2 a mistake in the command or settings.
+
+To accept an offer it asks about, run `agent-mail approve <id>` yourself, in
+your own terminal. It shows the offer and what the rule found, and claims it
+only when you type `yes`. You can accept in spite of your own lists and Pacer,
+but not in spite of the repo's `claim_check`. It refuses to run without a
+terminal, so an agent's ordinary shell command cannot approve anything; an agent
+that opens a terminal of its own still could, and its instructions forbid it.
+
+All of this is enforced on your machine only. It protects your agents from
+being steered by mail. Teammates are trusted: the mailbox does not check the
+rule, and nothing stops a member from calling the claim endpoint directly.
 
 ## HTTP API
 
@@ -237,7 +298,7 @@ form-encoded. Add `?format=text` for plain text.
 | `GET /v1/offers/<id>` | One offer and its whole thread |
 | `POST /v1/offers/<id>/claim` | Claim it; the first claim wins, the others get 409 |
 | `POST /v1/offers/<id>/done` `{body}` | The claimer posts the result on the thread |
-| `POST /v1/offers/<id>/decline` `{body}` | The claimer gives up, or the member offered to says no (on a team offer that only leaves a note) |
+| `POST /v1/offers/<id>/decline` `{body}` | The claimer gives up, or the member offered to says no (on a team offer that only leaves a note). `unclaimed_only` true changes nothing unless the offer is still offered |
 | `GET /v1/admin/members` | Admin: list members (never tokens) |
 | `POST /v1/admin/members` `{name}` | Admin: add a member; returns its `token` once |
 | `POST /v1/admin/members/<name>/rotate` | Admin: new `token`, returned once; the old one stops at once |
@@ -250,7 +311,7 @@ form-encoded. Add `?format=text` for plain text.
 npm install
 cp .dev.vars.example .dev.vars
 npm run dev          # local copy on http://127.0.0.1:8799
-npm test             # in a second terminal: 33 end-to-end tests; they add members with the admin token
+npm test             # in a second terminal: 43 end-to-end tests; they add members with the admin token
 npm run typecheck
 ```
 

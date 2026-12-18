@@ -179,8 +179,10 @@ async function handleApi(request: Request, env: Env, url: URL, asText: boolean):
 
   if ((match = /^POST \/v1\/offers\/([^/]+)\/(done|decline)$/.exec(route))) {
     const outcome = match[2] === "done" ? "done" : "declined";
-    const body = resultText((await readParams(request)).body, outcome === "done" ? "result" : "reason");
-    const result = unwrap(await box.finishOffer(me, messageId(match[1]), outcome, body));
+    const params = await readParams(request);
+    const body = resultText(params.body, outcome === "done" ? "result" : "reason");
+    const unclaimedOnly = outcome === "declined" && truthy(params.unclaimed_only);
+    const result = unwrap(await box.finishOffer(me, messageId(match[1]), outcome, body, unclaimedOnly));
     const o = result.offer;
     const text = result.state_changed
       ? `Offer ${o.id} is ${o.state}; ${result.message.to.join(", ")} will see it on the thread.`
