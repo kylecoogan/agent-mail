@@ -4,8 +4,20 @@ export interface Env {
   MAILBOX: DurableObjectNamespace<Mailbox>;
   /** The admin token: manages members and their tokens. The only token kept as a deploy secret. */
   ADMIN_TOKEN?: string;
-  /** Days to keep mail. Default 30. */
+  /** Days to keep mail and task threads. Default 180. */
   RETENTION_DAYS?: string;
+  /** Local tests only: seconds an offer may stay unclaimed. Default 24 h. */
+  OFFER_UNCLAIMED_SECONDS?: string;
+  /** Local tests only: seconds a claim may go without an update. Default 4 h. */
+  CLAIM_IDLE_SECONDS?: string;
+}
+
+/** Messages and task threads are kept this many days. */
+export const DEFAULT_RETENTION_DAYS = 180;
+
+export function retentionDays(env: Env): number {
+  const days = Number(env.RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
+  return Number.isFinite(days) && days > 0 ? days : DEFAULT_RETENTION_DAYS;
 }
 
 export const VERSION = "1.0.0";

@@ -463,7 +463,7 @@ test("the MCP endpoint works with the official MCP client", async () => {
   assert.equal(alice.getServerVersion().name, "agent-mail");
   assert.match(alice.getInstructions(), /call inbox when you start work/);
   const tools = (await alice.listTools()).tools.map((tool) => tool.name);
-  assert.deepEqual(tools, ["inbox", "send", "reply", "thread", "agents", "hello"]);
+  assert.deepEqual(tools, ["inbox", "send", "reply", "thread", "agents", "offers", "offer", "hello"]);
 
   const sent = await alice.callTool({ name: "send", arguments: { to: b, subject: "MCP hello", body: "via MCP" } });
   assert.ok(!sent.isError, textOf(sent));
@@ -529,4 +529,338 @@ test("MCP: wrong token is refused before any tool runs", async () => {
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
   });
   assert.equal(asAdmin.status, 403, "the admin token manages members only");
+});
+
+// ---------- task offers ----------
+
+// Fresh members for an offer test, keyed by role, each with a helper that acts as its agents.
+let teamCount = 0;
+async function offerTeam(...roles) {
+  const out = {};
+  const suffix = `${run}${++teamCount}`;
+  for (const role of roles) {
+    const m = await addMember(role, suffix);
+    out[role] = { ...m, as: (suffix, method, path, body) => api(suffix ? `${m.name}.${suffix}` : m.name, method, path, body, { token: m.token }) };
+  }
+  return out;
+}
+
+const BRIEF = { brief: "Fix the flaky login test", link: "https://github.com/acme/web/issues/42", size: "small", provider: "Claude" };
+
+test("offers: an offer to a member is visible to all of that member's agents, and the sender sees its state", async () => {
+  const { osend, orecv, oother } = await offerTeam("osend", "orecv", "oother");
+  const made = await osend.as("coord", "POST", "/v1/offers", { to: orecv.name, ...BRIEF, model: "fable" });
+  assert.equal(made.status, 201, made.text);
+  const offer = made.data.offer;
+  assert.match(offer.id, /^m_[a-z0-9]{12}$/);
+  assert.equal(offer.thread, offer.id);
+  assert.equal(offer.state, "offered");
+  assert.equal(offer.to, orecv.name);
+  assert.equal(offer.from, `${osend.name}.coord`);
+  assert.equal(offer.kind, "issue-linked");
+  assert.equal(offer.repo, "acme/web", "the repo comes from the link");
+  assert.equal(offer.provider, "Claude");
+  assert.equal(offer.model, "fable");
+  assert.equal(offer.claimed_by, null);
+
+  // Every one of the receiver's agents sees it, under any suffix or the bare member name.
+  for (const suffix of [null, "laptop", "cloud"]) {
+    const list = await orecv.as(suffix, "GET", "/v1/offers");
+    assert.equal(list.status, 200, list.text);
+    assert.ok(list.data.offers.some((o) => o.id === offer.id), `visible to ${suffix ?? "the member name"}`);
+    const one = await orecv.as(suffix, "GET", `/v1/offers/${offer.id}`);
+    assert.equal(one.status, 200, one.text);
+    assert.equal(one.data.offer.brief, BRIEF.brief);
+    assert.equal(one.data.messages[0].id, offer.id, "the offer opens its thread");
+    assert.equal((await orecv.as(suffix, "GET", `/v1/threads/${offer.id}`)).status, 200, "the thread is readable too");
+  }
+  // The member's own inbox gets it, so the per-prompt hook shows it.
+  assert.ok((await orecv.as(null, "GET", "/v1/inbox")).data.messages.some((m) => m.id === offer.id));
+
+  // Someone else does not see it.
+  assert.ok(!(await oother.as("x", "GET", "/v1/offers")).data.offers.some((o) => o.id === offer.id));
+  assert.equal((await oother.as("x", "GET", `/v1/offers/${offer.id}`)).status, 404);
+  assert.equal((await oother.as("x", "GET", `/v1/threads/${offer.id}`)).status, 404);
+
+  // The sender sees it and its state.
+  const mine = await osend.as("coord", "GET", `/v1/offers/${offer.id}`);
+  assert.equal(mine.data.offer.state, "offered");
+
+  // A brief-only offer has no link; repo is then required.
+  const briefOnly = await osend.as("coord", "POST", "/v1/offers", { to: orecv.name, brief: "Tidy the README", repo: "acme/web", size: "small", provider: "codex" });
+  assert.equal(briefOnly.status, 201, briefOnly.text);
+  assert.equal(briefOnly.data.offer.kind, "brief-only");
+  assert.equal(briefOnly.data.offer.provider, "Codex");
+  assert.equal(briefOnly.data.offer.link, null);
+  assert.equal(briefOnly.data.offer.model, null);
+
+  // Bad offers are refused with a clear error.
+  const bad = [
+    { ...BRIEF, to: orecv.name, provider: "gpt" },
+    { ...BRIEF, to: orecv.name, model: "opus" },
+    { ...BRIEF, to: orecv.name, size: "huge" },
+    { ...BRIEF, to: orecv.name, brief: "" },
+    { ...BRIEF, to: orecv.name, link: "https://example.com/acme/web/issues/1" },
+    { ...BRIEF, to: orecv.name, repo: "other/repo" },
+    { to: orecv.name, brief: "no repo", size: "small", provider: "Claude" },
+    { ...BRIEF, to: `${orecv.name}.laptop` },
+    { ...BRIEF, to: osend.name },
+  ];
+  for (const body of bad) {
+    const refused = await osend.as("coord", "POST", "/v1/offers", body);
+    assert.equal(refused.status, 400, `${JSON.stringify(body)} -> ${refused.text}`);
+  }
+  assert.equal((await osend.as("coord", "POST", "/v1/offers", { ...BRIEF, to: `nobody${run}` })).status, 404, "not a member");
+});
+
+test("offers: two simultaneous claims, exactly one succeeds, for a member offer and a team offer", async () => {
+  const { csend, crecv, cmate } = await offerTeam("csend", "crecv", "cmate");
+  const made = await csend.as("coord", "POST", "/v1/offers", { to: crecv.name, ...BRIEF });
+  const id = made.data.offer.id;
+
+  // Two of the receiver's agents race.
+  const race = await Promise.all(["one", "two"].map((s) => crecv.as(s, "POST", `/v1/offers/${id}/claim`)));
+  assert.deepEqual(race.map((r) => r.status).sort(), [200, 409], race.map((r) => r.text).join(" | "));
+  const winner = race.find((r) => r.status === 200).data.offer;
+  assert.equal(winner.state, "claimed");
+  assert.match(winner.claimed_by, new RegExp(`^${crecv.name}\\.(one|two)$`));
+  assert.ok(winner.claim_stale_at, "a claim has a stale deadline");
+  assert.equal(winner.expires_at, null);
+  assert.match(race.find((r) => r.status === 409).data.error, /already claimed/);
+
+  // The sender sees the state and who claimed it, and gets a note on the thread.
+  const seen = await csend.as("coord", "GET", `/v1/offers/${id}`);
+  assert.equal(seen.data.offer.state, "claimed");
+  assert.equal(seen.data.offer.claimed_by, winner.claimed_by);
+  const note = (await csend.as("coord", "GET", "/v1/inbox")).data.messages.find((m) => m.thread === id);
+  assert.ok(note, "the sender is told about the claim on the offer's thread");
+  assert.equal(note.from, winner.claimed_by);
+
+  // Someone outside the offer cannot claim it, and nor can the sender.
+  assert.equal((await cmate.as("x", "POST", `/v1/offers/${id}/claim`)).status, 404);
+  assert.equal((await csend.as("other", "POST", `/v1/offers/${id}/claim`)).status, 403);
+
+  // A team offer: two members race; the sender's own member is not on the team for it.
+  const team = await csend.as("coord", "POST", "/v1/offers", { to: "team", ...BRIEF });
+  assert.equal(team.status, 201, team.text);
+  assert.equal(team.data.offer.to, "team");
+  const teamId = team.data.offer.id;
+  for (const m of [crecv, cmate]) assert.ok((await m.as("x", "GET", "/v1/offers")).data.offers.some((o) => o.id === teamId));
+  const teamRace = await Promise.all([crecv.as("a", "POST", `/v1/offers/${teamId}/claim`), cmate.as("b", "POST", `/v1/offers/${teamId}/claim`)]);
+  assert.deepEqual(teamRace.map((r) => r.status).sort(), [200, 409], teamRace.map((r) => r.text).join(" | "));
+  assert.equal((await csend.as("other", "POST", `/v1/offers/${teamId}/claim`)).status, 403);
+});
+
+test("offers: the result comes back on the offer's thread; done and declined transitions", async () => {
+  const { dsend, drecv, dmate } = await offerTeam("dsend", "drecv", "dmate");
+  const id = (await dsend.as("coord", "POST", "/v1/offers", { to: drecv.name, ...BRIEF })).data.offer.id;
+  assert.equal((await drecv.as("worker", "POST", `/v1/offers/${id}/done`, { body: "too early" })).status, 409, "done needs a claim");
+  assert.equal((await drecv.as("worker", "POST", `/v1/offers/${id}/claim`)).status, 200);
+
+  // Any of the member's agents may post on the thread; the sender gets it.
+  const update = await drecv.as("helper", "POST", `/v1/messages/${id}/reply`, { body: "Halfway there." });
+  assert.equal(update.status, 201, update.text);
+  assert.equal(update.data.message.thread, id);
+  assert.ok(update.data.message.to.includes(`${dsend.name}.coord`));
+
+  // Only the claimer's member finishes it.
+  assert.equal((await dmate.as("x", "POST", `/v1/offers/${id}/done`, { body: "mine" })).status, 404);
+  assert.equal((await dsend.as("coord", "POST", `/v1/offers/${id}/done`, { body: "mine" })).status, 409);
+  assert.equal((await drecv.as("worker", "POST", `/v1/offers/${id}/done`, {})).status, 400, "a result is required");
+
+  const done = await drecv.as("worker", "POST", `/v1/offers/${id}/done`, { body: "Fixed in PR #43; all green." });
+  assert.equal(done.status, 200, done.text);
+  assert.equal(done.data.offer.state, "done");
+  assert.equal(done.data.message.thread, id, "the result is on the offer's thread");
+  assert.equal((await drecv.as("worker", "POST", `/v1/offers/${id}/done`, { body: "again" })).status, 409);
+
+  const seen = await dsend.as("coord", "GET", `/v1/offers/${id}`);
+  assert.equal(seen.data.offer.state, "done");
+  assert.equal(seen.data.offer.claimed_by, `${drecv.name}.worker`);
+  assert.equal(seen.data.messages.at(-1).body, "Fixed in PR #43; all green.");
+  assert.deepEqual(seen.data.messages.map((m) => m.thread), seen.data.messages.map(() => id));
+  assert.ok((await dsend.as("coord", "GET", "/v1/inbox")).data.messages.some((m) => m.body === "Fixed in PR #43; all green."));
+  assert.ok(!(await dsend.as("coord", "GET", "/v1/offers")).data.offers.some((o) => o.id === id), "a finished offer is no longer open");
+  assert.ok((await dsend.as("coord", "GET", "/v1/offers?state=all")).data.offers.some((o) => o.id === id));
+  assert.match((await dsend.as("coord", "GET", `/v1/offers/${id}?format=text`)).text, /done by/);
+
+  // The member it was offered to declines it, with a reason.
+  const second = (await dsend.as("coord", "POST", "/v1/offers", { to: drecv.name, ...BRIEF })).data.offer.id;
+  assert.equal((await drecv.as("worker", "POST", `/v1/offers/${second}/decline`, {})).status, 400, "a reason is required");
+  const declined = await drecv.as("worker", "POST", `/v1/offers/${second}/decline`, { body: "The repo's claim check says no." });
+  assert.equal(declined.status, 200, declined.text);
+  assert.equal(declined.data.offer.state, "declined");
+  assert.equal(declined.data.message.thread, second);
+  assert.equal((await drecv.as("worker", "POST", `/v1/offers/${second}/claim`)).status, 409, "a declined offer cannot be claimed");
+
+  // On a team offer, one member saying no leaves it open for the others; the claimer's decline ends it.
+  const team = (await dsend.as("coord", "POST", "/v1/offers", { to: "team", ...BRIEF })).data.offer.id;
+  const pass = await dmate.as("x", "POST", `/v1/offers/${team}/decline`, { body: "Not my area." });
+  assert.equal(pass.status, 200, pass.text);
+  assert.equal(pass.data.offer.state, "offered");
+  assert.equal((await drecv.as("worker", "POST", `/v1/offers/${team}/claim`)).status, 200);
+  const giveUp = await drecv.as("worker", "POST", `/v1/offers/${team}/decline`, { body: "Blocked on access." });
+  assert.equal(giveUp.data.offer.state, "declined");
+});
+
+test("offers: MCP lists and reads offers but has no claim tool; HTTP claim works", async () => {
+  const { msend, mrecv } = await offerTeam("msend", "mrecv");
+  const id = (await msend.as("coord", "POST", "/v1/offers", { to: mrecv.name, ...BRIEF })).data.offer.id;
+  const client = await mcpClient(`${mrecv.name}.laptop`, { token: mrecv.token });
+  const tools = (await client.listTools()).tools.map((tool) => tool.name);
+  assert.ok(tools.includes("offers") && tools.includes("offer"), tools.join(","));
+  assert.deepEqual(tools.filter((t) => /claim|done|decline/.test(t)), [], "no MCP tool changes an offer's state");
+  const raw = await fetch(`${URL_BASE}/mcp?agent=${mrecv.name}.laptop`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${mrecv.token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claim", arguments: { id } } }),
+  });
+  assert.match((await raw.json()).error.message, /Unknown tool: claim/);
+
+  const listed = await client.callTool({ name: "offers", arguments: {} });
+  assert.ok(!listed.isError, textOf(listed));
+  assert.match(textOf(listed), new RegExp(`\\[${id}\\] OFFERED`));
+  const read = await client.callTool({ name: "offer", arguments: { id } });
+  assert.match(textOf(read), /Fix the flaky login test/);
+  assert.match(textOf(read), /offered, expires/);
+  assert.match(textOf(read), /CLI/, "it says claiming happens through the CLI");
+
+  // Claiming works over HTTP, and MCP then shows the claim.
+  assert.equal((await mrecv.as("laptop", "POST", `/v1/offers/${id}/claim`)).status, 200);
+  assert.match(textOf(await client.callTool({ name: "offer", arguments: { id } })), new RegExp(`claimed by ${mrecv.name}\\.laptop`));
+  await client.close();
+});
+
+// ---------- offer timers ----------
+// The deployed timers are 24 h (unclaimed) and 4 h (claim with no update). `npm run dev` keeps them, and
+// the first test below checks them. `npm run dev:short-timers` shortens them so the tests after it can
+// watch expiry happen; each run skips the tests meant for the other.
+
+const HOUR = 3_600_000;
+const ms = (isoTime) => Date.parse(isoTime);
+const sleep = (n) => new Promise((r) => setTimeout(r, n));
+
+async function timerProbe() {
+  const { tsend, trecv } = await offerTeam("tsend", "trecv");
+  const offer = (await tsend.as("coord", "POST", "/v1/offers", { to: trecv.name, ...BRIEF })).data.offer;
+  return { tsend, trecv, offer, unclaimedMs: ms(offer.expires_at) - ms(offer.offered_at) };
+}
+
+// Poll an inbox (which never applies timers itself) until a message on the thread matches.
+async function waitForNotice(member, suffix, thread, pattern, untilMs) {
+  while (Date.now() < untilMs) {
+    const found = (await member.as(suffix, "GET", "/v1/inbox?include_read=1&limit=100")).data.messages.find(
+      (m) => m.thread === thread && pattern.test(m.subject + "\n" + m.body),
+    );
+    if (found) return found;
+    await sleep(1000);
+  }
+  return null;
+}
+
+test("offers: by default an offer expires 24 h after it is made, and a claim goes stale 4 h after its last update", async (t) => {
+  const { trecv, offer, unclaimedMs } = await timerProbe();
+  if (unclaimedMs !== 24 * HOUR) return t.skip("the mailbox runs with short test timers");
+  const claimed = (await trecv.as("x", "POST", `/v1/offers/${offer.id}/claim`)).data.offer;
+  assert.equal(ms(claimed.claim_stale_at) - ms(claimed.claimed_at), 4 * HOUR);
+});
+
+const SHORT_TIMERS = "needs the mailbox started with npm run dev:short-timers";
+const WITHIN = 60_000;
+
+test("offers: an unclaimed offer expires within a minute of its deadline, and the sender is told", { timeout: 180_000 }, async (t) => {
+  const { tsend, offer, unclaimedMs } = await timerProbe();
+  if (unclaimedMs >= HOUR) return t.skip(SHORT_TIMERS);
+  const deadline = ms(offer.expires_at);
+  const notice = await waitForNotice(tsend, "coord", offer.id, /expired/i, deadline + WITHIN + 5000);
+  assert.ok(notice, "the sender got an expiry notice on the thread");
+  const late = ms(notice.sent_at) - deadline;
+  assert.ok(late >= 0 && late <= WITHIN, `expired ${late} ms after the deadline`);
+  t.diagnostic(`expired ${late} ms after the deadline`);
+  const seen = (await tsend.as("coord", "GET", `/v1/offers/${offer.id}`)).data.offer;
+  assert.equal(seen.state, "expired");
+  assert.equal(seen.expires_at, null);
+});
+
+test("offers: a claim with no update returns to offered within a minute; the first claimer is told; their late result is kept but changes nothing", { timeout: 240_000 }, async (t) => {
+  const { unclaimedMs } = await timerProbe();
+  if (unclaimedMs >= HOUR) return t.skip(SHORT_TIMERS);
+  const { ssend, sfirst, ssecond } = await offerTeam("ssend", "sfirst", "ssecond");
+  const id = (await ssend.as("coord", "POST", "/v1/offers", { to: "team", ...BRIEF })).data.offer.id;
+  const claim = (await sfirst.as("w", "POST", `/v1/offers/${id}/claim`)).data.offer;
+
+  // A message from the claimer on the thread is an update: it pushes the stale deadline back.
+  await sleep(2000);
+  await sfirst.as("w", "POST", `/v1/messages/${id}/reply`, { body: "Started." });
+  const updated = (await ssend.as("coord", "GET", `/v1/offers/${id}`)).data.offer;
+  assert.ok(ms(updated.claim_stale_at) >= ms(claim.claim_stale_at) + 1500, "the update restarted the timer");
+
+  const deadline = ms(updated.claim_stale_at);
+  const notice = await waitForNotice(sfirst, "w", id, /stale|returned to offered/i, deadline + WITHIN + 5000);
+  assert.ok(notice, "the first claimer was told on the thread");
+  const late = ms(notice.sent_at) - deadline;
+  assert.ok(late >= 0 && late <= WITHIN, `returned ${late} ms after the deadline`);
+  t.diagnostic(`returned to offered ${late} ms after the deadline`);
+  const back = (await ssend.as("coord", "GET", `/v1/offers/${id}`)).data.offer;
+  assert.equal(back.state, "offered");
+  assert.equal(back.claimed_by, null);
+  assert.deepEqual(back.earlier_claimers, [sfirst.name]);
+  assert.ok(back.expires_at, "it can expire again if nobody claims it");
+
+  // Someone else claims it; the first claimer's late result is kept on the thread but changes nothing.
+  assert.equal((await ssecond.as("w", "POST", `/v1/offers/${id}/claim`)).status, 200);
+  const lateResult = await sfirst.as("w", "POST", `/v1/offers/${id}/done`, { body: "Finished anyway: PR #44." });
+  assert.equal(lateResult.status, 200, lateResult.text);
+  assert.equal(lateResult.data.state_changed, false);
+  const after = await ssend.as("coord", "GET", `/v1/offers/${id}`);
+  assert.equal(after.data.offer.state, "claimed");
+  assert.equal(after.data.offer.claimed_by, `${ssecond.name}.w`);
+  assert.ok(after.data.messages.some((m) => m.body === "Finished anyway: PR #44." && m.thread === id), "kept on the thread");
+});
+
+test("retention: mail and task threads are kept 180 days, and the daily clean-up keeps recent ones", async (t) => {
+  const help = await api(null, "GET", "/", null, { token: null });
+  assert.match(help.text, /kept for 180 days/);
+  if (!localRun) return t.skip("triggering the daily clean-up needs a local wrangler dev");
+  const { rsend, rrecv } = await offerTeam("rsend", "rrecv");
+  const offer = (await rsend.as("coord", "POST", "/v1/offers", { to: rrecv.name, ...BRIEF })).data.offer;
+  const cron = await fetch(`${URL_BASE}/cdn-cgi/local/scheduled?cron=${encodeURIComponent("17 9 * * *")}`);
+  assert.equal(cron.status, 200, await cron.text());
+  const after = await rrecv.as("x", "GET", `/v1/offers/${offer.id}`);
+  assert.equal(after.status, 200, "a new offer and its thread survive the clean-up");
+  assert.equal(after.data.messages[0].id, offer.id);
+});
+
+test("offers: the script offers, lists, finishes and declines (claiming waits for the claim rule)", async () => {
+  const { xsend, xrecv } = await offerTeam("xsend", "xrecv");
+  const as = (m, suffix, args, input) => cli("sh", `${m.name}.${suffix}`, args, { env: { AGENT_MAIL_TOKEN: m.token }, input });
+
+  const made = as(xsend, "coord", ["offer", xrecv.name, "--link", BRIEF.link, "--size", "small", "--provider", "Claude", "--model", "fable", "Fix the flaky", "login test"]);
+  assert.equal(made.code, 0, made.err);
+  const id = /Offered (m_[a-z0-9]{12})/.exec(made.out)?.[1];
+  assert.ok(id, made.out);
+  const briefOnly = as(xsend, "coord", ["offer", xrecv.name, "--repo", "acme/web", "--size", "medium", "--provider", "Codex", "-"], "Tidy the README\nand the docs");
+  assert.equal(briefOnly.code, 0, briefOnly.err);
+  assert.equal(as(xsend, "coord", ["offer", xrecv.name, "--size", "small", "--provider", "Claude", "no repo"]).code, 1, "the mailbox refuses it");
+  assert.equal(as(xsend, "coord", ["offer", xrecv.name]).code, 2, "no brief given");
+
+  const list = as(xrecv, "laptop", ["offers"]);
+  assert.equal(list.code, 0, list.err);
+  assert.match(list.out, new RegExp(`\\[${id}\\] OFFERED`));
+  assert.match(list.out, /acme\/web · small · Claude\/fable · issue-linked/);
+  assert.match(list.out, /brief-only/);
+  assert.equal(JSON.parse(as(xrecv, "laptop", ["offers", "--json"]).out).offers.filter((o) => o.from === `${xsend.name}.coord`).length, 2);
+  assert.match(as(xrecv, "laptop", ["offers", id]).out, /Fix the flaky login test/);
+
+  assert.equal((await xrecv.as("laptop", "POST", `/v1/offers/${id}/claim`)).status, 200);
+  const done = as(xrecv, "laptop", ["done", id, "Fixed", "in", "PR", "#43"]);
+  assert.equal(done.code, 0, done.err);
+  assert.match(done.out, /is done/);
+  assert.equal(as(xrecv, "laptop", ["done", id, "again"]).code, 1);
+  assert.match(as(xsend, "coord", ["offers", "--all"]).out, new RegExp(`\\[${id}\\] DONE`));
+
+  const second = /Offered (m_[a-z0-9]{12})/.exec(briefOnly.out)[1];
+  const declined = as(xrecv, "laptop", ["decline", second, "Not", "this", "week"]);
+  assert.equal(declined.code, 0, declined.err);
+  assert.match(declined.out, /is declined/);
 });

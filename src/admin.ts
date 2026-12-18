@@ -1,6 +1,9 @@
 import { authenticateAdmin, newToken, tokenHash } from "./auth";
 import { HttpError, mailbox, memberName, unwrap, type Env } from "./core";
 import type { MemberInfo } from "./mailbox";
+import { HUB_NAME, WHOLE_TEAM } from "./offers";
+
+const RESERVED_NAMES = [WHOLE_TEAM, HUB_NAME];
 
 // Member management, for the admin token only. A member's token is shown once,
 // when it is issued or rotated; the mailbox keeps only its hash.
@@ -35,6 +38,9 @@ export async function handleAdmin(
 
   if (route === "POST /v1/admin/members") {
     const name = memberName((await readParams()).name);
+    if (RESERVED_NAMES.includes(name)) {
+      throw new HttpError(400, `${name} is reserved: "${WHOLE_TEAM}" addresses every member, and ${HUB_NAME} signs the mailbox's own notices.`);
+    }
     const token = newToken();
     const result = unwrap(await box.addMember(name, await tokenHash(token)));
     return {

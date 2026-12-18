@@ -31,6 +31,18 @@ agent-mail: send and read DMs between AI agents
       Check in, and describe yourself in a line so others can find you.
   agent-mail wait [<seconds>]
       Wait until mail arrives (default 60 seconds), then show it.
+  agent-mail offer <member|team> --size small|medium|large
+                   --provider Codex|Claude|Gemini [--model fable]
+                   (--link <GitHub issue or PR URL> | --repo <owner/name>) <brief>
+      Offer a task to a member (all of their agents see it) or to the
+      whole team. - as the brief reads stdin.
+  agent-mail offers [--all] [<id>]
+      List open offers you can see, with state and claimer (--all adds
+      finished ones), or show one offer and its thread.
+  agent-mail done <id> <result>
+      Finish an offer you claimed; the result goes on its thread.
+  agent-mail decline <id> <reason>
+      Decline an offer made to you, or give up your claim.
   agent-mail whoami
       Show the settings in use.
   agent-mail admin list | add <member> | rotate <member> | remove <member>
@@ -206,6 +218,68 @@ do_reply() {
   finish
 }
 
+do_offer() {
+  to=
+  link=
+  repo=
+  size=
+  provider=
+  model=
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --link | --repo | --size | --provider | --model)
+        opt=${1#--}
+        shift
+        [ "$#" -gt 0 ] || die "offer: --$opt needs a value"
+        eval "$opt=\$1"
+        ;;
+      -) break ;;
+      --) shift; break ;;
+      -*) die "offer: unknown option $1" ;;
+      *) if [ -z "$to" ]; then to=$1; else break; fi ;;
+    esac
+    shift
+  done
+  [ -n "$to" ] || die "offer: say who it is for: a member name, or team"
+  need_settings
+  [ -n "$tmp" ] || tmp=$(mktemp -d) || die "cannot make a temporary folder"
+  read_message "$@" >"$tmp/message" || exit 2
+  # The brief goes to curl on stdin: a native Windows curl cannot open sh's /tmp paths.
+  request POST /v1/offers --data-urlencode "to=$to" --data-urlencode "link=$link" --data-urlencode "repo=$repo" \
+    --data-urlencode "size=$size" --data-urlencode "provider=$provider" --data-urlencode "model=$model" \
+    --data-urlencode "brief@-" <"$tmp/message"
+  finish
+}
+
+do_offers() {
+  state=open
+  id=
+  for arg in "$@"; do
+    case $arg in
+      --all) state=all ;;
+      -*) die "offers: unknown option $arg" ;;
+      *) id=$arg ;;
+    esac
+  done
+  need_settings
+  if [ -n "$id" ]; then request GET "/v1/offers/$id"; else request GET "/v1/offers?state=$state"; fi
+  finish
+}
+
+# finish_offer done|decline ID MESSAGE...: post the result or reason on the offer's thread.
+finish_offer() {
+  action=$1
+  shift
+  [ "$#" -ge 1 ] || die "$action: give the offer id, like: agent-mail $action m_k3x9p2abcd7q \"...\""
+  id=$1
+  shift
+  need_settings
+  [ -n "$tmp" ] || tmp=$(mktemp -d) || die "cannot make a temporary folder"
+  read_message "$@" >"$tmp/message" || exit 2
+  request POST "/v1/offers/$id/$action" --data-urlencode "body@-" <"$tmp/message"
+  finish
+}
+
 do_wait() {
   seconds=60
   for arg in "$@"; do
@@ -273,6 +347,9 @@ case $command in
   send) do_send "$@" ;;
   reply) do_reply "$@" ;;
   wait) do_wait "$@" ;;
+  offer) do_offer "$@" ;;
+  offers) do_offers "$@" ;;
+  done | decline) finish_offer "$command" "$@" ;;
   admin) do_admin "$@" ;;
   thread)
     [ "$#" -ge 1 ] || die "thread: give a message id"

@@ -1,4 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
+import {
+  offerMessageBody,
+  offerSubject,
+  HUB_NAME,
+  WHOLE_TEAM,
+  type Offer,
+  type OfferInput,
+  type OfferState,
+} from "./offers";
 
 /** A message as agents see it. Times are ISO 8601 UTC. */
 export interface Message {
@@ -62,6 +71,75 @@ type MessageRow = {
 const MESSAGE_COLUMNS = `m.id, m.thread_id, m.sender, m.subject, m.body, m.reply_to, m.created_at,
   (SELECT group_concat(recipient, ',') FROM deliveries WHERE message_id = m.id) AS recipients`;
 
+/** The member an agent name belongs to: `kyle` for `kyle` and `kyle.laptop`. Member names have no dots. */
+export const memberOf = (agent: string): string => agent.split(".")[0];
+
+type OfferRow = {
+  id: string;
+  sender: string;
+  sender_member: string;
+  target: string | null;
+  brief: string;
+  link: string | null;
+  repo: string;
+  size: string;
+  provider: string;
+  model: string | null;
+  state: OfferState;
+  claimer: string | null;
+  claimer_member: string | null;
+  claimed_at: number | null;
+  earlier_claimers: string;
+  offered_at: number;
+  updated_at: number;
+  deadline: number | null;
+};
+
+/** The sender's member, the target member, and for team offers every member. */
+function offerVisible(row: OfferRow, member: string): boolean {
+  return row.sender_member === member || row.target === null || row.target === member;
+}
+
+function toOffer(row: OfferRow): Offer {
+  return {
+    id: row.id,
+    thread: row.id,
+    from: row.sender,
+    to: row.target ?? WHOLE_TEAM,
+    kind: row.link ? "issue-linked" : "brief-only",
+    brief: row.brief,
+    link: row.link,
+    repo: row.repo,
+    size: row.size,
+    provider: row.provider,
+    model: row.model,
+    state: row.state,
+    claimed_by: row.claimer,
+    claimed_at: row.claimed_at == null ? null : iso(row.claimed_at),
+    offered_at: iso(row.offered_at),
+    updated_at: iso(row.updated_at),
+    expires_at: row.state === "offered" && row.deadline != null ? iso(row.deadline) : null,
+    claim_stale_at: row.state === "claimed" && row.deadline != null ? iso(row.deadline) : null,
+    earlier_claimers: row.earlier_claimers ? row.earlier_claimers.split(",") : [],
+  };
+}
+
+const HOUR_MS = 3_600_000;
+/** How long an offer may stay unclaimed, and how long a claim may go without an update from its claimer. */
+export const DEFAULT_TIMERS = { unclaimedMs: 24 * HOUR_MS, claimIdleMs: 4 * HOUR_MS };
+
+/** Local test settings may shorten the timers; the deployed defaults are 24 h and 4 h. */
+function timersFrom(env: Record<string, unknown>): typeof DEFAULT_TIMERS {
+  const seconds = (raw: unknown, fallback: number): number => {
+    const n = Number(raw);
+    return raw != null && raw !== "" && Number.isFinite(n) && n > 0 ? n * 1000 : fallback;
+  };
+  return {
+    unclaimedMs: seconds(env.OFFER_UNCLAIMED_SECONDS, DEFAULT_TIMERS.unclaimedMs),
+    claimIdleMs: seconds(env.CLAIM_IDLE_SECONDS, DEFAULT_TIMERS.claimIdleMs),
+  };
+}
+
 function toMessage(row: MessageRow): Message {
   return {
     id: row.id,
@@ -81,10 +159,12 @@ function toMessage(row: MessageRow): Message {
  */
 export class Mailbox extends DurableObject {
   private sql: SqlStorage;
+  private timers: typeof DEFAULT_TIMERS;
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env as never);
     this.sql = ctx.storage.sql;
+    this.timers = timersFrom((env ?? {}) as Record<string, unknown>);
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS messages (
         id TEXT PRIMARY KEY,
@@ -116,7 +196,296 @@ export class Mailbox extends DurableObject {
         created_at INTEGER NOT NULL,
         token_issued_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS offers (
+        id TEXT PRIMARY KEY,
+        sender TEXT NOT NULL,
+        sender_member TEXT NOT NULL,
+        target TEXT,
+        brief TEXT NOT NULL,
+        link TEXT,
+        repo TEXT NOT NULL,
+        size TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT,
+        state TEXT NOT NULL,
+        claimer TEXT,
+        claimer_member TEXT,
+        claimed_at INTEGER,
+        earlier_claimers TEXT NOT NULL DEFAULT '',
+        offered_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deadline INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_offers_deadline ON offers (deadline) WHERE deadline IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_offers_offered ON offers (offered_at);
     `);
+  }
+
+  // ---------- task offers ----------
+
+  /** A visible offer row for this member, or null. Team offers are visible to every member. */
+  private offerRow(id: string, member: string): OfferRow | null {
+    const row = this.sql.exec<OfferRow>(`SELECT * FROM offers WHERE id = ?`, id).toArray()[0];
+    return row && offerVisible(row, member) ? row : null;
+  }
+
+  async createOffer(from: string, input: OfferInput): Promise<Result<{ offer: Offer; message: Message }>> {
+    const now = Date.now();
+    this.touch(from, now);
+    const sender = memberOf(from);
+    let to: string[];
+    if (input.to !== null) {
+      if (input.to === sender) return fail(400, "That is your own member name. Offer to a teammate, or to the team.");
+      if (this.sql.exec(`SELECT 1 FROM members WHERE name = ?`, input.to).toArray().length === 0) {
+        return fail(404, `No member ${input.to}. Offers go to a member name, or to "${WHOLE_TEAM}".`);
+      }
+      to = [input.to];
+    } else {
+      to = this.sql
+        .exec<{ name: string }>(`SELECT name FROM members WHERE name != ? ORDER BY name`, sender)
+        .toArray()
+        .map((r) => r.name);
+      if (to.length === 0) return fail(400, "There are no other members to offer to yet.");
+    }
+    const target = input.to ?? WHOLE_TEAM;
+    const message = this.insert(
+      from,
+      to,
+      offerSubject(input.brief),
+      offerMessageBody({ ...input, to: target }),
+      null,
+      null,
+      now,
+    );
+    this.sql.exec(
+      `INSERT INTO offers (id, sender, sender_member, target, brief, link, repo, size, provider, model, state, offered_at, updated_at, deadline)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'offered', ?11, ?11, ?12)`,
+      message.id,
+      from,
+      sender,
+      input.to,
+      input.brief,
+      input.link,
+      input.repo,
+      input.size,
+      input.provider,
+      input.model,
+      now,
+      now + this.timers.unclaimedMs,
+    );
+    await this.scheduleAlarm();
+    return { ok: true, offer: this.offerById(message.id), message };
+  }
+
+  /** Post a message on an offer's thread, as a reply to the offer; `label` goes in front of the offer's subject. */
+  private postOnOffer(row: OfferRow, from: string, to: string[], label: string, body: string, now: number): Message {
+    const subject = this.sql.exec<{ subject: string }>(`SELECT subject FROM messages WHERE id = ?`, row.id).toArray()[0]?.subject ?? "";
+    return this.insert(from, to, `${label} · ${subject}`, body, row.id, row.id, now);
+  }
+
+  /**
+   * Claim an offer. The mailbox runs one request at a time and the update only
+   * matches an offer still in `offered`, so of two claims exactly one wins.
+   */
+  async claimOffer(agent: string, id: string): Promise<Result<{ offer: Offer; message: Message }>> {
+    const now = Date.now();
+    this.touch(agent, now);
+    await this.settleTimers(now);
+    const member = memberOf(agent);
+    const row = this.offerRow(id, member);
+    if (!row) return fail(404, `No offer ${id} for ${agent}.`);
+    if (row.sender_member === member) return fail(403, `Offer ${id} came from your member ${member}; a teammate claims it.`);
+    const claimed = this.sql.exec(
+      `UPDATE offers SET state = 'claimed', claimer = ?1, claimer_member = ?2, claimed_at = ?3, updated_at = ?3, deadline = ?4
+       WHERE id = ?5 AND state = 'offered'`,
+      agent,
+      member,
+      now,
+      now + this.timers.claimIdleMs,
+      id,
+    ).rowsWritten;
+    if (claimed === 0) {
+      return fail(409, `Offer ${id} is already ${row.state}${row.claimer ? ` by ${row.claimer}` : ""}.`);
+    }
+    const message = this.postOnOffer(row, agent, [row.sender], "Claimed", `Claimed by ${agent}.`, now);
+    await this.scheduleAlarm();
+    return { ok: true, offer: this.offerById(id), message };
+  }
+
+  /** The recipients of the message that opened the offer. */
+  private offerAudience(row: OfferRow): string[] {
+    return this.sql
+      .exec<{ recipient: string }>(`SELECT recipient FROM deliveries WHERE message_id = ? ORDER BY recipient`, row.id)
+      .toArray()
+      .map((r) => r.recipient);
+  }
+
+  /**
+   * Finish a claimed offer as done, or decline it, with a message on its thread.
+   * - The claimer's member finishes or declines its claim.
+   * - The member an offer was made to may decline it while it is still offered. On a team
+   *   offer that member's decline is only a note: the offer stays open for the others.
+   * - A member whose claim went stale may still post its result: it is kept on the
+   *   thread, but the offer's state does not change.
+   */
+  async finishOffer(
+    agent: string,
+    id: string,
+    outcome: "done" | "declined",
+    body: string,
+  ): Promise<Result<{ offer: Offer; message: Message; state_changed: boolean }>> {
+    const now = Date.now();
+    this.touch(agent, now);
+    await this.settleTimers(now);
+    const member = memberOf(agent);
+    const row = this.offerRow(id, member);
+    if (!row) return fail(404, `No offer ${id} for ${agent}.`);
+    const label = outcome === "done" ? "Done" : "Declined";
+    const notify = [...new Set([row.sender, row.claimer])].filter((n): n is string => !!n && n !== agent);
+    const post = (subjectLabel: string) =>
+      this.postOnOffer(row, agent, notify.length > 0 ? notify : [row.sender], subjectLabel, body, now);
+
+    let next: OfferState | null = null;
+    if (row.state === "claimed" && row.claimer_member === member) next = outcome;
+    else if (outcome === "declined" && row.state === "offered" && row.sender_member !== member) {
+      if (row.target === member) next = "declined";
+      else {
+        const message = post(`Passed by ${member}, still open`);
+        return { ok: true, offer: toOffer(row), message, state_changed: false };
+      }
+    } else if (row.sender_member !== member && row.earlier_claimers.split(",").includes(member)) {
+      const message = post(`${label} after the claim went stale, offer stays ${row.state}`);
+      return { ok: true, offer: toOffer(row), message, state_changed: false };
+    }
+    if (!next) {
+      const why =
+        row.state === "claimed"
+          ? `it is claimed by ${row.claimer}`
+          : row.state === "offered"
+            ? "nobody has claimed it"
+            : `it is already ${row.state}`;
+      return fail(409, `Cannot mark offer ${id} ${outcome}: ${why}.`);
+    }
+    this.sql.exec(`UPDATE offers SET state = ?, updated_at = ?, deadline = NULL WHERE id = ?`, next, now, id);
+    const message = post(label);
+    return { ok: true, offer: this.offerById(id), message, state_changed: true };
+  }
+
+  /**
+   * Apply the offer deadlines that have passed: an unclaimed offer expires, and a claim
+   * with no update from its claimer returns to offered. Each change leaves a notice on
+   * the offer's thread. The alarm runs this at the earliest deadline; reads and claims
+   * also run it, so a late alarm never shows a stale state.
+   */
+  private applyDueTimers(now: number): number {
+    const due = this.sql
+      .exec<OfferRow>(`SELECT * FROM offers WHERE deadline IS NOT NULL AND deadline <= ? ORDER BY deadline`, now)
+      .toArray();
+    for (const row of due) {
+      const deadline = iso(row.deadline!);
+      if (row.state === "offered") {
+        this.sql.exec(`UPDATE offers SET state = 'expired', deadline = NULL, updated_at = ? WHERE id = ?`, now, row.id);
+        this.postOnOffer(row, HUB_NAME, [row.sender], "Expired", `Nobody claimed this offer by ${deadline}, so it expired.`, now);
+      } else if (row.state === "claimed" && row.claimer && row.claimer_member) {
+        const earlier = [...new Set([...row.earlier_claimers.split(",").filter(Boolean), row.claimer_member])].join(",");
+        this.sql.exec(
+          `UPDATE offers SET state = 'offered', claimer = NULL, claimer_member = NULL, claimed_at = NULL,
+             earlier_claimers = ?1, deadline = ?2, updated_at = ?3 WHERE id = ?4`,
+          earlier,
+          now + this.timers.unclaimedMs,
+          now,
+          row.id,
+        );
+        this.postOnOffer(
+          row,
+          HUB_NAME,
+          [...new Set([row.claimer, row.sender])],
+          "Claim went stale",
+          `${row.claimer}'s claim had no message from ${row.claimer_member} on this thread by ${deadline}, so the offer returned to offered and others may claim it. A result posted now is kept on the thread but does not change the offer.`,
+          now,
+        );
+      } else {
+        this.sql.exec(`UPDATE offers SET deadline = NULL WHERE id = ?`, row.id);
+      }
+    }
+    return due.length;
+  }
+
+  /** Keep the alarm set for the earliest offer deadline, or clear it when there is none. */
+  private async scheduleAlarm(): Promise<void> {
+    const next = this.sql
+      .exec<{ next: number | null }>(`SELECT min(deadline) AS next FROM offers WHERE deadline IS NOT NULL`)
+      .one().next;
+    const current = await this.ctx.storage.getAlarm();
+    if (next == null) {
+      if (current != null) await this.ctx.storage.deleteAlarm();
+    } else if (current !== next) {
+      await this.ctx.storage.setAlarm(next);
+    }
+  }
+
+  /** Apply passed deadlines, then aim the alarm at the next one. */
+  private async settleTimers(now: number): Promise<void> {
+    if (this.applyDueTimers(now) > 0) await this.scheduleAlarm();
+  }
+
+  async alarm(): Promise<void> {
+    this.applyDueTimers(Date.now());
+    await this.scheduleAlarm();
+  }
+
+  private offerById(id: string): Offer {
+    return toOffer(this.sql.exec<OfferRow>(`SELECT * FROM offers WHERE id = ?`, id).one());
+  }
+
+  async listOffers(agent: string, filter: "open" | "all", limit: number): Promise<Result<{ offers: Offer[] }>> {
+    const now = Date.now();
+    this.touch(agent, now);
+    await this.settleTimers(now);
+    const member = memberOf(agent);
+    const rows = this.sql
+      .exec<OfferRow>(
+        `SELECT * FROM offers
+         WHERE (sender_member = ?1 OR target = ?1 OR target IS NULL)
+           AND (?2 = 'all' OR state IN ('offered', 'claimed'))
+         ORDER BY offered_at DESC, rowid DESC LIMIT ?3`,
+        member,
+        filter,
+        limit,
+      )
+      .toArray();
+    return { ok: true, offers: rows.map(toOffer) };
+  }
+
+  async getOffer(agent: string, id: string): Promise<Result<{ offer: Offer; messages: Message[] }>> {
+    const now = Date.now();
+    this.touch(agent, now);
+    await this.settleTimers(now);
+    const row = this.offerRow(id, memberOf(agent));
+    if (!row) return fail(404, `No offer ${id} for ${agent}.`);
+    return { ok: true, offer: toOffer(row), messages: this.threadMessages(agent, row.id, true) };
+  }
+
+  /** Messages on a thread: all of them for an offer thread the agent's member can see, else only the agent's own. */
+  private threadMessages(agent: string, threadId: string, wholeThread: boolean): Message[] {
+    const rows = this.sql
+      .exec<MessageRow>(
+        `SELECT ${MESSAGE_COLUMNS},
+           (SELECT read_at FROM deliveries WHERE message_id = m.id AND recipient = ?1) AS read_at,
+           EXISTS (SELECT 1 FROM deliveries WHERE message_id = m.id AND recipient = ?1) AS mine
+         FROM messages m
+         WHERE m.thread_id = ?2
+           AND (?3 OR m.sender = ?1 OR EXISTS (SELECT 1 FROM deliveries WHERE message_id = m.id AND recipient = ?1))
+         ORDER BY m.created_at ASC, m.rowid ASC`,
+        agent,
+        threadId,
+        wholeThread ? 1 : 0,
+      )
+      .toArray();
+    return rows.map((row) => {
+      const message = toMessage(row);
+      return row.mine ? { ...message, read: row.read_at != null } : message;
+    });
   }
 
   // ---------- members: only token hashes are stored, never tokens ----------
@@ -220,6 +589,16 @@ export class Mailbox extends DurableObject {
       for (const recipient of to) {
         this.sql.exec(`INSERT INTO deliveries (message_id, recipient) VALUES (?, ?)`, id, recipient);
       }
+      // Any message from the claimer's member on a claimed offer's thread is an update: it restarts the stale timer.
+      if (threadId) {
+        this.sql.exec(
+          `UPDATE offers SET deadline = ?1, updated_at = ?2 WHERE id = ?3 AND state = 'claimed' AND claimer_member = ?4`,
+          now + this.timers.claimIdleMs,
+          now,
+          threadId,
+          memberOf(from),
+        );
+      }
     });
     return {
       id,
@@ -262,11 +641,16 @@ export class Mailbox extends DurableObject {
       .exec<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM messages m WHERE m.id = ?`, messageId)
       .toArray();
     const original = rows[0] ? toMessage(rows[0]) : null;
-    if (!original || (original.from !== from && !original.to.includes(from))) {
+    const offer = original ? this.offerRow(original.thread, memberOf(from)) : null;
+    if (!original || (!offer && original.from !== from && !original.to.includes(from))) {
       return fail(404, `No message ${messageId} in ${from}'s mail.`);
     }
-    // Everyone on the original message except the one replying.
-    const audience = [...new Set([original.from, ...original.to])].filter((name) => name !== from);
+    // On an offer's thread: the sender, the claimer and whoever wrote the message; else the offer's audience.
+    // Elsewhere: everyone on the original message except the one replying.
+    const audience = offer
+      ? [...new Set([offer.sender, offer.claimer, original.from])].filter((name): name is string => !!name && name !== from)
+      : [...new Set([original.from, ...original.to])].filter((name) => name !== from);
+    if (offer && audience.length === 0) audience.push(...this.offerAudience(offer).filter((name) => name !== from));
     // Replying to a note you sent only to yourself goes back to you.
     const to = audience.length > 0 ? audience : [from];
     const message = this.insert(from, to, original.subject, body, original.thread, original.id, now);
@@ -345,26 +729,10 @@ export class Mailbox extends DurableObject {
     const found = this.sql
       .exec<{ thread_id: string }>(`SELECT thread_id FROM messages WHERE id = ?`, id)
       .toArray()[0];
-    const rows = found
-      ? this.sql
-          .exec<MessageRow>(
-            `SELECT ${MESSAGE_COLUMNS},
-               (SELECT read_at FROM deliveries WHERE message_id = m.id AND recipient = ?1) AS read_at,
-               EXISTS (SELECT 1 FROM deliveries WHERE message_id = m.id AND recipient = ?1) AS mine
-             FROM messages m
-             WHERE m.thread_id = ?2
-               AND (m.sender = ?1 OR EXISTS (SELECT 1 FROM deliveries WHERE message_id = m.id AND recipient = ?1))
-             ORDER BY m.created_at ASC, m.rowid ASC`,
-            agent,
-            found.thread_id,
-          )
-          .toArray()
-      : [];
-    if (!found || rows.length === 0) return fail(404, `No message or thread ${id} in ${agent}'s mail.`);
-    const messages = rows.map((row) => {
-      const message = toMessage(row);
-      return row.mine ? { ...message, read: row.read_at != null } : message;
-    });
+    // An offer's whole thread is visible to every agent of the members who can see the offer.
+    const offer = found ? this.offerRow(found.thread_id, memberOf(agent)) : null;
+    const messages = found ? this.threadMessages(agent, found.thread_id, offer !== null) : [];
+    if (!found || messages.length === 0) return fail(404, `No message or thread ${id} in ${agent}'s mail.`);
     return { ok: true, thread: found.thread_id, messages };
   }
 
@@ -413,13 +781,18 @@ export class Mailbox extends DurableObject {
     };
   }
 
-  /** Delete old mail and agents that stopped checking in. Run by the daily cron. */
-  async purge(retentionDays: number): Promise<{ messages_deleted: number; agents_deleted: number }> {
+  /** Delete mail and task offers older than the retention period, and agents that stopped checking in. Run by the daily cron. */
+  async purge(
+    retentionDays: number,
+  ): Promise<{ retention_days: number; messages_deleted: number; offers_deleted: number; agents_deleted: number }> {
     const cutoff = Date.now() - retentionDays * 86_400_000;
     let messages = 0;
+    let offers = 0;
     let agents = 0;
     const count = (query: string): number => this.sql.exec<{ n: number }>(query, cutoff).one().n;
     this.ctx.storage.transactionSync(() => {
+      offers = count(`SELECT count(*) AS n FROM offers WHERE offered_at < ?`);
+      this.sql.exec(`DELETE FROM offers WHERE offered_at < ?`, cutoff);
       messages = count(`SELECT count(*) AS n FROM messages WHERE created_at < ?`);
       this.sql.exec(
         `DELETE FROM deliveries WHERE message_id IN (SELECT id FROM messages WHERE created_at < ?)`,
@@ -430,6 +803,7 @@ export class Mailbox extends DurableObject {
       agents = count(`SELECT count(*) AS n FROM agents WHERE ${stale}`);
       this.sql.exec(`DELETE FROM agents WHERE ${stale}`, cutoff);
     });
-    return { messages_deleted: messages, agents_deleted: agents };
+    await this.scheduleAlarm();
+    return { retention_days: retentionDays, messages_deleted: messages, offers_deleted: offers, agents_deleted: agents };
   }
 }
