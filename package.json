@@ -6,6 +6,7 @@
     "dev": "wrangler dev --port 8799",
     "dev:short-timers": "wrangler dev --port 8799 --var OFFER_UNCLAIMED_SECONDS:20 --var CLAIM_IDLE_SECONDS:10",
     "test": "node --test test/e2e.test.mjs",
+    "test:handoff": "node test/handoff-scenario.mjs",
     "typecheck": "tsc -p .",
     "deploy": "wrangler deploy",
     "setup": "bash scripts/deploy-wizard.sh"

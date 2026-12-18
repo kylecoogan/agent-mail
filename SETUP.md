@@ -13,6 +13,7 @@ what it does not do, see [README.md](README.md).
 | Deploy wizard | `scripts/deploy-wizard.sh` | Walks you through sign-in, deploy, the admin token and your own member token |
 | Agent settings | `setup/` | Paste-ready hooks, MCP settings and the instruction text for agents |
 | Tests | `test/e2e.test.mjs` | 43 end-to-end tests against a local copy |
+| Handoff scenario | `test/handoff-scenario.mjs` | One handoff, and one declined, with a real local Pacer. Run apart from the tests |
 
 ## 1. Deploy it (once, about five minutes)
 
@@ -321,12 +322,33 @@ timers, so they skip until you run the suite again against
 `npm run dev:short-timers` (20 s and 10 s), which in turn skips the check of
 the real timers. Run both to cover everything.
 
+### The handoff scenario with a real Pacer
+
+`npm test` uses a stand-in for Pacer. This separate command runs a whole handoff
+with the real one: `pacer suggest` names a teammate, they get the offer, their
+`agent-mail claim` asks their own Pacer, and the result comes back. A second run
+has a receiver whose Pacer says no. Only the repo's claim check is a stub.
+
+It needs Windows (Pacer's team mode does too) and a built checkout of
+[pacer](https://github.com/kylecoogan/pacer) with `pacer suggest`; run
+`npm ci` and `npm run build` there first. Then, in PowerShell:
+
+```powershell
+$env:PACER_CHECKOUT = "C:\path\to\pacer"
+npm run test:handoff
+```
+
+It starts and stops its own mailbox and Pacer sync server on free ports, with
+made-up members, usage and tokens in a temporary folder. It does not use your
+own Pacer or its settings. Without a usable Pacer build it fails; it never skips.
+
 ## What has and has not been tested
 
 Tested against a local copy (`wrangler dev`): the HTTP API, the script under
 `sh`, `dash` and `bash`, the MCP server with the official MCP client and with
 Claude Code's own client, token checks, the daily clean-up, and a dry-run
-deploy build.
+deploy build. The handoff scenario ran on Windows against a local build of
+Pacer's `team-mode` branch (commit e51c879).
 
 Not tested, because they need your accounts: the real Cloudflare deploy, the
 Codex CLI settings in `setup/` (written from OpenAI's docs), and the network
