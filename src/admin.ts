@@ -66,8 +66,8 @@ export async function handleAdmin(
     const result = unwrap(await box.removeMember(name));
     return {
       status: 200,
-      text: `Removed member ${name}; its token no longer works.`,
-      data: { removed: result.removed },
+      text: `Removed member ${name}; its token no longer works. Its mail and offers are kept as ${result.kept_as} until they are too old; whoever you add as ${name} next starts with none of them.`,
+      data: { removed: result.removed, kept_as: result.kept_as },
     };
   }
 

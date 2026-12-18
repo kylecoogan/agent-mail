@@ -168,6 +168,97 @@ test("the admin lists, rotates and removes members, and old tokens stop working 
   assert.equal((await admin("GET", "/v1/admin/members", null, { token: "wrong-token-wrong-token" })).status, 401);
 });
 
+test("a removed member's mail, threads and offers stay hidden from whoever is added under that name; rotating keeps everything", async () => {
+  const { qsend, qmate, qold } = await offerTeam("qsend", "qmate", "qold");
+  const send = async (from, suffix, to, body) => (await from.as(suffix, "POST", "/v1/messages", { to, body })).data.message.id;
+  const offerTo = async (to) => (await qsend.as("coord", "POST", "/v1/offers", { to, ...BRIEF })).data.offer.id;
+  const stateOf = async (id) => (await qsend.as("coord", "GET", `/v1/offers/${id}`)).data.offer;
+
+  await qold.as("laptop", "POST", "/v1/hello", { about: `the old holder's laptop ${run}` });
+  const shared = await send(qsend, "coord", [`${qold.name}.laptop`, qold.name, `${qmate.name}.x`], "For the three of you.");
+  const answer = (await qold.as("laptop", "POST", `/v1/messages/${shared}/reply`, { body: "From the old holder." })).data.message.id;
+  const open = await offerTo(qold.name);
+  const claimed = await offerTo(qold.name);
+  const teamClaimed = await offerTo("team");
+  for (const id of [claimed, teamClaimed]) assert.equal((await qold.as("laptop", "POST", `/v1/offers/${id}/claim`)).status, 200);
+  const sent = (await qold.as("laptop", "POST", "/v1/offers", { to: qmate.name, ...BRIEF })).data.offer.id;
+  const staleAt = (await stateOf(teamClaimed)).claim_stale_at;
+
+  // A new token keeps everything.
+  const rotated = (await admin("POST", `/v1/admin/members/${qold.name}/rotate`)).data.token;
+  const asRotated = (suffix, path) => api(`${qold.name}.${suffix}`, "GET", path, null, { token: rotated });
+  assert.ok((await asRotated("laptop", "/v1/inbox?include_read=1")).data.messages.some((m) => m.id === shared));
+  assert.equal((await asRotated("laptop", `/v1/offers/${claimed}`)).data.offer.claimed_by, `${qold.name}.laptop`);
+
+  const before = (await qmate.as("x", "GET", "/v1/alerts")).data.cursor;
+  assert.equal((await admin("DELETE", `/v1/admin/members/${qold.name}`)).status, 200);
+  // Sent to the name after the removal, so still meant for the old holder.
+  const gap = await send(qsend, "coord", `${qold.name}.laptop`, "Are you still there?");
+  const added = await admin("POST", "/v1/admin/members", { name: qold.name });
+  assert.equal(added.status, 201, added.text);
+  const qnew = (suffix, method, path, body) => api(suffix ? `${qold.name}.${suffix}` : qold.name, method, path, body, { token: added.data.token });
+
+  for (const suffix of [null, "laptop", "cloud"]) {
+    const who = suffix ?? "the member name";
+    assert.deepEqual((await qnew(suffix, "GET", "/v1/inbox?include_read=1")).data.messages, [], `inbox of ${who}`);
+    for (const id of [shared, answer, gap, open, claimed, sent]) {
+      assert.equal((await qnew(suffix, "GET", `/v1/threads/${id}`)).status, 404, `thread for ${who}`);
+      assert.equal((await qnew(suffix, "POST", `/v1/messages/${id}/reply`, { body: "Mine?" })).status, 404, `reply for ${who}`);
+    }
+    for (const id of [open, claimed, sent]) {
+      assert.equal((await qnew(suffix, "GET", `/v1/offers/${id}`)).status, 404, `offer for ${who}`);
+      for (const action of ["claim", "done", "decline"]) {
+        assert.equal((await qnew(suffix, "POST", `/v1/offers/${id}/${action}`, { body: "x" })).status, 404, `${action} for ${who}`);
+      }
+    }
+    const listed = (await qnew(suffix, "GET", "/v1/offers?state=all&limit=100")).data.offers.map((o) => o.id);
+    for (const id of [open, claimed, sent]) assert.ok(!listed.includes(id));
+  }
+  assert.deepEqual((await qnew(null, "GET", "/v1/alerts?after=0&limit=100")).data.alerts, [], "no alerts about the old holder's mail");
+  const laptop = (await qnew("laptop", "POST", "/v1/hello", {})).data.agent;
+  assert.deepEqual([laptop.about, laptop.unread], ["", 0], "a fresh start for the agent names too");
+  const agents = (await qmate.as("x", "GET", "/v1/agents")).data.agents;
+  assert.ok(!agents.some((a) => a.about === `the old holder's laptop ${run}`), "the old holder's agents are no longer listed");
+
+  // The whole team can see a team offer, but the old holder's claim on it is not the new holder's.
+  assert.equal((await qnew("laptop", "GET", `/v1/offers/${teamClaimed}`)).status, 200);
+  await sleep(50);
+  assert.equal((await qnew("laptop", "POST", `/v1/messages/${teamClaimed}/reply`, { body: "Still on it." })).status, 201);
+  for (const action of ["done", "decline"]) {
+    assert.equal((await qnew("laptop", "POST", `/v1/offers/${teamClaimed}/${action}`, { body: "x" })).status, 409, action);
+  }
+
+  // Nothing changed for the others: the offers run on with their own timers, and shared threads are whole.
+  const after = await stateOf(teamClaimed);
+  assert.deepEqual([after.state, after.claim_stale_at], ["claimed", staleAt], "not refreshed by the new holder");
+  assert.equal((await stateOf(open)).state, "offered");
+  const thread = (await qmate.as("x", "GET", `/v1/threads/${shared}`)).data.messages;
+  assert.deepEqual(thread.map((m) => m.body), ["For the three of you.", "From the old holder."]);
+  // An answer to the old holder does not reach the new one.
+  await qmate.as("x", "POST", `/v1/messages/${answer}/reply`, { body: "Thanks, about that secret plan." });
+  assert.deepEqual((await qnew("laptop", "GET", "/v1/inbox?include_read=1")).data.messages, []);
+  assert.deepEqual((await qnew(null, "GET", `/v1/alerts?after=${before}`)).data.alerts, []);
+
+  // Mail from now on is the new holder's.
+  const fresh = await send(qsend, "coord", `${qold.name}.laptop`, "Welcome.");
+  assert.deepEqual((await qnew("laptop", "GET", "/v1/inbox")).data.messages.map((m) => m.id), [fresh]);
+  const freshOffer = await offerTo(qold.name);
+  assert.equal((await qnew("laptop", "POST", `/v1/offers/${freshOffer}/claim`)).status, 200);
+
+  // The same again: each holder of a name is kept apart.
+  assert.equal((await admin("DELETE", `/v1/admin/members/${qold.name}`)).status, 200);
+  const third = (await admin("POST", "/v1/admin/members", { name: qold.name })).data.token;
+  assert.deepEqual((await api(`${qold.name}.laptop`, "GET", "/v1/inbox?include_read=1", null, { token: third })).data.messages, []);
+  assert.equal((await api(`${qold.name}.laptop`, "GET", `/v1/offers/${freshOffer}`, null, { token: third })).status, 404);
+});
+
+test("mail sent to a name before its first member is added waits for them", async () => {
+  const early = `early${run}`;
+  const id = (await api(name("early-bird"), "POST", "/v1/messages", { to: `${early}.laptop`, body: "Welcome aboard." })).data.message.id;
+  const { token } = await addMember("early");
+  assert.deepEqual((await api(`${early}.laptop`, "GET", "/v1/inbox", null, { token })).data.messages.map((m) => m.id), [id]);
+});
+
 // Storage is only visible on a local `wrangler dev`, so this one test looks at its files directly:
 // the mailbox's SQLite files and the local copy of the Worker's logs and traces.
 const LOCAL_STATE = fileURLToPath(new URL("../.wrangler/state/v3", import.meta.url));
@@ -1422,6 +1513,16 @@ test("claim rule: brief-only offers, ask_first and a missing rule ask the person
   }
   const answer = JSON.parse(json.result.out);
   assert.deepEqual([answer.outcome, answer.offer], ["ask", json.id]);
+});
+
+test("claim rule: an open offer from a removed member is not mistaken for one from an allowed teammate", async () => {
+  const { zsend, zrecv } = await offerTeam("zsend", "zrecv");
+  const id = (await zsend.as("coord", "POST", "/v1/offers", { to: zrecv.name, ...BRIEF })).data.offer.id;
+  assert.equal((await admin("DELETE", `/v1/admin/members/${zsend.name}`)).status, 200);
+  const setup = claimSetup(zsend);
+  const result = await cliAsync(`${zrecv.name}.laptop`, zrecv.token, ["claim", id], { env: setup.env });
+  assert.equal(result.code, DECLINED, result.err);
+  assert.match(result.out, new RegExp(`${zsend.name}~1 is not on .* allowed teammates`));
 });
 
 test("claim rule: a rule with a mistake in it stops the claim instead of being guessed at", async () => {

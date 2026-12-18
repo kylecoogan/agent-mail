@@ -105,6 +105,12 @@ const INBOX_ITEMS = `
   WHERE o.state = 'offered' AND ?1 != ?2
     AND NOT EXISTS (SELECT 1 FROM offer_reads r WHERE r.message_id = o.id AND r.agent = ?1)`;
 
+/**
+ * A member name can pass to someone else: removed, then added again. `FORMER_MARK` cannot occur in a name, so
+ * what belonged to `kyle` before is kept as `kyle~1`, and `kyle~1.laptop`, where no token can reach it.
+ */
+const FORMER_MARK = "~";
+
 type OfferRow = {
   id: string;
   sender: string;
@@ -226,6 +232,10 @@ export class Mailbox extends DurableObject {
         token_hash TEXT NOT NULL UNIQUE,
         created_at INTEGER NOT NULL,
         token_issued_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS former_members (
+        name TEXT PRIMARY KEY,
+        times_removed INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS offers (
         id TEXT PRIMARY KEY,
@@ -550,12 +560,16 @@ export class Mailbox extends DurableObject {
     if (this.sql.exec(`SELECT 1 FROM members WHERE name = ?`, name).toArray().length > 0) {
       return fail(409, `${name} is already a member. Rotate its token instead.`);
     }
-    this.sql.exec(
-      `INSERT INTO members (name, token_hash, created_at, token_issued_at) VALUES (?1, ?2, ?3, ?3)`,
-      name,
-      tokenHash,
-      now,
-    );
+    this.ctx.storage.transactionSync(() => {
+      // Mail sent to a removed member's name in the meantime was still meant for them.
+      this.setFormerMemberAside(name);
+      this.sql.exec(
+        `INSERT INTO members (name, token_hash, created_at, token_issued_at) VALUES (?1, ?2, ?3, ?3)`,
+        name,
+        tokenHash,
+        now,
+      );
+    });
     return { ok: true, member: { name, created_at: iso(now), token_issued_at: iso(now) } };
   }
 
@@ -591,11 +605,65 @@ export class Mailbox extends DurableObject {
     return { ok: true, member: { name, created_at: iso(row.created_at), token_issued_at: iso(now) } };
   }
 
-  /** Remove a member; its token stops working at once. Its mail stays until retention removes it. */
-  async removeMember(name: string): Promise<Result<{ removed: string }>> {
-    const changed = this.sql.exec(`DELETE FROM members WHERE name = ?`, name).rowsWritten;
-    if (changed === 0) return fail(404, `No member ${name}.`);
-    return { ok: true, removed: name };
+  /**
+   * Remove a member; its token stops working at once. Its mail and offers are kept until retention removes
+   * them, under a name of the former member's own, so whoever is added under this name next starts empty.
+   */
+  async removeMember(name: string): Promise<Result<{ removed: string; kept_as: string }>> {
+    return this.ctx.storage.transactionSync(() => {
+      const changed = this.sql.exec(`DELETE FROM members WHERE name = ?`, name).rowsWritten;
+      if (changed === 0) return fail(404, `No member ${name}.`);
+      this.sql.exec(
+        `INSERT INTO former_members (name, times_removed) VALUES (?, 1)
+         ON CONFLICT (name) DO UPDATE SET times_removed = times_removed + 1`,
+        name,
+      );
+      return { ok: true, removed: name, kept_as: this.setFormerMemberAside(name)! };
+    });
+  }
+
+  /**
+   * Rename everything held under a removed member's name, and under its agents' names, to the former member's:
+   * mail, read marks, agents, and its part in offers. Other members' copies stay as they are, showing that name.
+   * Does nothing, and returns null, when the name was never removed.
+   */
+  private setFormerMemberAside(name: string): string | null {
+    const times = this.sql
+      .exec<{ times_removed: number }>(`SELECT times_removed FROM former_members WHERE name = ?`, name)
+      .toArray()[0]?.times_removed;
+    if (times === undefined) return null;
+    const former = `${name}${FORMER_MARK}${times}`;
+    const agentColumns = [
+      ["messages", "sender"],
+      ["deliveries", "recipient"],
+      ["offer_reads", "agent"],
+      ["agents", "name"],
+      ["offers", "sender"],
+      ["offers", "sender_member"],
+      ["offers", "target"],
+      ["offers", "claimer"],
+      ["offers", "claimer_member"],
+    ];
+    for (const [table, column] of agentColumns) {
+      // `kyle` itself, and from `kyle.` up to the character after the dot: every `kyle.<suffix>`.
+      this.sql.exec(
+        `UPDATE OR REPLACE ${table} SET ${column} = ?2 || substr(${column}, length(?1) + 1)
+         WHERE ${column} = ?1 OR (${column} > ?1 || '.' AND ${column} < ?1 || '/')`,
+        name,
+        former,
+      );
+    }
+    const claimedBefore = this.sql
+      .exec<{ id: string; earlier_claimers: string }>(
+        `SELECT id, earlier_claimers FROM offers WHERE instr(',' || earlier_claimers || ',', ',' || ? || ',') > 0`,
+        name,
+      )
+      .toArray();
+    for (const { id, earlier_claimers } of claimedBefore) {
+      const renamed = earlier_claimers.split(",").map((member) => (member === name ? former : member));
+      this.sql.exec(`UPDATE offers SET earlier_claimers = ? WHERE id = ?`, renamed.join(","), id);
+    }
+    return former;
   }
 
   /** Record that an agent checked in. Throttled so polling costs few writes. */
@@ -827,7 +895,9 @@ export class Mailbox extends DurableObject {
   async agents(agent: string): Promise<Result<{ agents: AgentInfo[] }>> {
     const now = Date.now();
     this.touch(agent, now);
-    const rows = this.sql.exec<AgentRow>(`SELECT name, last_seen, about FROM agents ORDER BY last_seen DESC`).toArray();
+    const rows = this.sql
+      .exec<AgentRow>(`SELECT name, last_seen, about FROM agents WHERE instr(name, ?) = 0 ORDER BY last_seen DESC`, FORMER_MARK)
+      .toArray();
     return { ok: true, agents: rows.map((row) => this.agentInfo(row)) };
   }
 

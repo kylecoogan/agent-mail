@@ -586,7 +586,8 @@ function readOffer(text) {
   return {
     brief: String(offer.brief),
     size: field("size", /^[a-z]+$/),
-    from: field("from", /^[a-z0-9_-]+(\.[a-z0-9._-]+)?$/).split(".")[0],
+    // A removed member shows as kyle~1.
+    from: field("from", /^[a-z0-9_-]+(~[0-9]+)?(\.[a-z0-9._-]+)?$/).split(".")[0],
     statedRepo: field("repo", /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
     linkedRepo: link && `${owner}/${name}`,
     link,
