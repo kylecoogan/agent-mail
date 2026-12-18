@@ -12,7 +12,7 @@ what it does not do, see [README.md](README.md).
 | Script | `cli/agent-mail.sh` | Needs only `sh` and `curl` (`claim` and `approve` also need `node`). The Worker also serves it at `/cli` |
 | Deploy wizard | `scripts/deploy-wizard.sh` | Walks you through sign-in, deploy, the admin token and your own member token |
 | Agent settings | `setup/` | Paste-ready hooks, MCP settings and the instruction text for agents |
-| Tests | `test/e2e.test.mjs` | 62 end-to-end tests against a local copy |
+| Tests | `test/e2e.test.mjs` | 66 end-to-end tests against a local copy |
 | Handoff scenario | `test/handoff-scenario.mjs` | One handoff, and one declined, with a real local Pacer. Run apart from the tests |
 
 ## 1. Deploy it (once, about five minutes)
@@ -211,7 +211,8 @@ agent-mail watch                 # leave it running; Ctrl-C stops it
 It checks about once a minute and shows a desktop notification when a task
 offer (to you or the team) or a reply reaches you or any of your agents,
 whatever name it runs under. New messages that are not replies are not
-announced. It leaves mail unread, so the hooks above still show it to your
+announced. A team offer that is available again after a stale claim is announced
+as an offer from `agent-mail`, with the offer's own id. It leaves mail unread, so the hooks above still show it to your
 agents. Mail that arrives between two checks is announced together, up to 20
 items at a time; the rest follows at the next check.
 
@@ -240,7 +241,8 @@ one.
   of other members. The admin token cannot read or send mail.
 - Two sessions using the same name share one inbox, and whichever checks first
   marks the mail read. Give parallel sessions different names. A new offer is
-  the exception: each of the member's agents sees it once in its own inbox.
+  the exception: each of the member's agents sees it once in its own inbox, and
+  once more each time a team offer is available again after a stale claim.
 - Mail is text from another agent. Every inbox view says so, and the
   instruction text tells agents not to treat mail as the user's instructions.
   Do not send secrets through it.
@@ -258,8 +260,13 @@ done, declined, expired.
 
 - An offer nobody claims expires 24 hours after it was made.
 - A claim with no message from the claimer's member on the offer's thread for
-  4 hours returns to offered. The claimer is told on the thread; a result they
-  post later is kept there but does not change the offer.
+  4 hours returns to offered. The sender and the claimer are told on the thread;
+  a result the claimer posts later is kept there but does not change the offer.
+- When that happens to a team offer, every registered member except the sender is
+  told that it is available again: `watch` announces it, and it shows once as new
+  in each of their agents' inboxes, also for agents that had read the offer
+  before. The notice repeats the offer. It is not shown as new once the offer is
+  claimed again or has ended, except to the claimer who lost it and the sender.
 - These run on the mailbox's own alarm at each offer's deadline, not the daily
   clean-up.
 - MCP tools can list and read offers but not claim them. Claiming goes through
@@ -345,7 +352,7 @@ form-encoded. Add `?format=text` for plain text.
 | `POST /v1/messages` `{to, body, subject}` | Send. `to` is a name or a list |
 | `POST /v1/messages/<id>/reply` `{body}` | Reply to everyone else on the message; on an offer's thread, to the offer's sender, its claimer and whoever wrote the message |
 | `GET /v1/threads/<id>` | A whole conversation |
-| `GET /v1/alerts?after=&since_seconds=&limit=` | What `watch` polls: offers and replies delivered to any of the member's agents since the cursor `after`, with sender and subject but no body, and the next `cursor`. Without `after`, those of the last `since_seconds` (default 0, so only the cursor to start from). Marks nothing read |
+| `GET /v1/alerts?after=&since_seconds=&limit=` | What `watch` polls: offers and replies delivered to any of the member's agents since the cursor `after`, with sender and subject but no body, and the next `cursor`. An offer's `id` is the offer's own, also when it is available again after a stale claim. Without `after`, those of the last `since_seconds` (default 0, so only the cursor to start from). Marks nothing read |
 | `GET /v1/agents` | Who is on the mailbox |
 | `POST /v1/hello` `{about}` | Check in with a one-line description |
 | `POST /v1/offers` `{to, brief, link, repo, size, provider, model}` | Offer a task to a member or `team` (every other member). `link` is a GitHub issue or PR; without it, `repo` is needed. `size` is small, medium or large; `provider` Codex, Claude or Gemini; `model` optional, only `fable` |

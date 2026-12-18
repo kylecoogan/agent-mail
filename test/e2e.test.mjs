@@ -173,6 +173,15 @@ test("the admin lists, rotates and removes members, and old tokens stop working 
     const malformed = await admin(method, `/v1/admin/members/${path}`);
     assert.equal(malformed.status, 400, `${method} ${path}: ${malformed.text}`);
   }
+  // Only the exact name will do: nothing is trimmed off to make it match a member.
+  const nora = await addMember("nora");
+  for (const near of [`${nora.name}%20`, `%20${nora.name}`, `${nora.name}%0A`, `${nora.name}%C2%A0`, nora.name.toUpperCase()]) {
+    for (const [method, path] of [["DELETE", near], ["POST", `${near}/rotate`]]) {
+      const refused = await admin(method, `/v1/admin/members/${path}`);
+      assert.equal(refused.status, 400, `${method} ${path}: ${refused.text}`);
+    }
+  }
+  assert.equal((await api(nora.name, "GET", "/v1/inbox", null, { token: nora.token })).status, 200, "still a member, with the same token");
 });
 
 test("mail sent to a name before its first member is added waits for them", async () => {
@@ -705,6 +714,10 @@ async function offerTeam(...roles) {
   return out;
 }
 
+// End a claim on a team offer. With short timers a claim left open goes stale, and the whole team, which is
+// every member of the tests still to come, is told.
+const settleClaim = async (m, id) => assert.equal((await m.as("x", "POST", `/v1/offers/${id}/done`, { body: "Done." })).status, 200);
+
 const BRIEF = { brief: "Fix the flaky login test", link: "https://github.com/acme/web/issues/42", size: "small", provider: "Claude" };
 
 test("offers: an offer to a member is visible to all of that member's agents, and the sender sees its state", async () => {
@@ -815,6 +828,7 @@ test("offers: a new offer appears once in the inbox of each of the member's agen
     assert.ok(!(await inbox(m, suffix)).messages.some((x) => x.id === team), `claimed: ${m.name}.${suffix}`);
   }
   assert.ok((await inbox(imate, "x", "?include_read=1")).messages.some((x) => x.id === team));
+  await settleClaim(imate, team);
   // The same after it ends.
   assert.equal((await irecv.as("laptop", "POST", `/v1/offers/${id}/decline`, { body: "No." })).status, 200);
   assert.deepEqual((await inbox(irecv, "another")).messages, [], "declined");
@@ -856,6 +870,7 @@ test("offers: two simultaneous claims, exactly one succeeds, for a member offer 
   const teamRace = await Promise.all([crecv.as("a", "POST", `/v1/offers/${teamId}/claim`), cmate.as("b", "POST", `/v1/offers/${teamId}/claim`)]);
   assert.deepEqual(teamRace.map((r) => r.status).sort(), [200, 409], teamRace.map((r) => r.text).join(" | "));
   assert.equal((await csend.as("other", "POST", `/v1/offers/${teamId}/claim`)).status, 403);
+  await settleClaim(teamRace[0].status === 200 ? crecv : cmate, teamId);
 });
 
 test("offers: the result comes back on the offer's thread; done and declined transitions", async () => {
@@ -946,6 +961,7 @@ test("offers: only a message from the claimer's member refreshes a claim", async
   assert.equal(await staleAt(), claimed, "another member's message");
   await say(uclaim, "other");
   assert.ok((await staleAt()) >= claimed + 100, "any agent of the claiming member");
+  await settleClaim(uclaim, id);
 });
 
 test("offers: MCP lists and reads offers but has no claim tool; HTTP claim works", async () => {
@@ -976,7 +992,6 @@ test("offers: MCP lists and reads offers but has no claim tool; HTTP claim works
   await client.close();
 });
 
-// With short timers its team offer comes back as new mail for everyone, so this runs after the tests that count mail.
 test("a removed member's mail, threads and offers stay hidden from whoever is added under that name; rotating keeps everything", async () => {
   const { qsend, qmate, qold } = await offerTeam("qsend", "qmate", "qold");
   const send = async (from, suffix, to, body) => (await from.as(suffix, "POST", "/v1/messages", { to, body })).data.message.id;
@@ -1059,6 +1074,13 @@ test("a removed member's mail, threads and offers stay hidden from whoever is ad
   const third = (await admin("POST", "/v1/admin/members", { name: qold.name })).data.token;
   assert.deepEqual((await api(`${qold.name}.laptop`, "GET", "/v1/inbox?include_read=1", null, { token: third })).data.messages, []);
   assert.equal((await api(`${qold.name}.laptop`, "GET", `/v1/offers/${freshOffer}`, null, { token: third })).status, 404);
+
+  // With short timers the old holder's claim goes stale soon. Nobody can end it, so take the offer over.
+  const left = ms(staleAt) - Date.now();
+  if (left > HOUR) return;
+  await sleep(left);
+  await until(async () => (await qmate.as("x", "POST", `/v1/offers/${teamClaimed}/claim`)).status === 200, "the old holder's claim to go stale");
+  await settleClaim(qmate, teamClaimed);
 });
 
 // ---------- watch ----------
@@ -1086,13 +1108,13 @@ async function until(check, what, timeoutMs = 120_000) {
 }
 
 // Everything one person's machine has: a settings folder, a stub notifier, a wake endpoint, and a proxy to the mailbox.
-async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, notifierEnd = "exit 0", down = false, polls = 1 } = {}) {
+async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, notifierEnd = "exit 0", down = false, slowMs = 0, polls = 1 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agent-mail-watch-"));
   const notified = join(dir, "notified").replaceAll("\\", "/");
   const notifier = join(dir, "notifier.sh").replaceAll("\\", "/");
   writeFileSync(notifier, `#!/bin/sh\n{ cat; printf '\\036'; } >>'${notified}'\n${notifierEnd}\n`, { mode: 0o755 });
 
-  const w = { dir, wakes: [], requests: [], wakeStatus: 204, mailboxDown: down, downText: "<h1>Bad gateway</h1>", hang: false, output: "", child: null };
+  const w = { dir, wakes: [], requests: [], wakeStatus: 204, mailboxDown: down, slowMs, downText: "<h1>Bad gateway</h1>", hang: false, output: "", child: null };
   const wake = await listen((request, response) => {
     w.wakes.push(request);
     response.writeHead(w.wakeStatus).end();
@@ -1101,6 +1123,7 @@ async function watcher(t, member, { shell = "sh", suffix = "laptop", env = {}, n
     w.requests.push({ ...request, down: w.mailboxDown });
     if (w.hang) return;
     if (w.mailboxDown) return response.writeHead(502, { "content-type": "text/html" }).end(w.downText);
+    if (w.slowMs) await sleep(w.slowMs);
     const { host, connection, "content-length": _, ...headers } = request.headers;
     const answer = await fetch(URL_BASE + request.url, { method: request.method, headers, body: request.body || undefined });
     response.writeHead(answer.status, Object.fromEntries([...answer.headers].filter(([k]) => !/^(content-length|content-encoding|transfer-encoding|connection)$/.test(k))));
@@ -1339,6 +1362,26 @@ test("watch: what arrives between the start and the first check that works is an
   await until(() => w.output.includes(`[${missed}]`), () => `the offer made while it was stopped; output:\n${w.output}`);
 });
 
+test("watch: once it says it is watching, a new offer is announced, however slow its first check is", { timeout: 300_000 }, async (t) => {
+  const { osend, orecv } = await offerTeam("osend", "orecv");
+  const offer = async (brief) => (await osend.as("x", "POST", "/v1/offers", { to: orecv.name, ...BRIEF, brief })).data.offer.id;
+  // The answer is slow in coming; and the same when the very first check fails and the one after it is slow.
+  for (const down of [false, true]) {
+    const old = await offer("From before the start");
+    if (down) await sleep(7_000);
+    const w = await watcher(t, orecv, { slowMs: 4_000, down, polls: 0 });
+    await until(() => /Watching for offers/.test(w.output), () => `it to be watching; output:\n${w.output}`);
+    w.mailboxDown = false;
+    const id = await offer("Made while it checks");
+    await until(() => w.output.includes(`[${id}]`), () => `the offer to be announced; output:\n${w.output}`, 30_000);
+    assert.ok(!w.output.includes(`[${old}]`), w.output);
+    w.slowMs = 0;
+    await w.polls(2);
+    assert.equal(w.output.split(`[${id}]`).length, 2, "once");
+    await w.stop();
+  }
+});
+
 test("watch: more than 20 new items are announced 20 at a time, each once", { timeout: 300_000 }, async (t) => {
   const { lsend, lrecv } = await offerTeam("lsend", "lrecv");
   const w = await watcher(t, lrecv);
@@ -1441,26 +1484,42 @@ test("offers: an unclaimed offer expires within a minute of its deadline, and th
   assert.deepEqual(answer.data.message.to, [trecv.name]);
 });
 
-test("offers: a claimer's message after the deadline does not revive the claim, however late the timer runs", { timeout: 180_000 }, async (t) => {
+test("offers: a claimer's message after the deadline does not revive the claim, however late the timer runs", { timeout: 240_000 }, async (t) => {
   const { unclaimedMs } = await timerProbe();
   if (unclaimedMs >= HOUR) return t.skip(SHORT_TIMERS);
   const { lasend, larecv } = await offerTeam("lasend", "larecv");
-  // Each message aims at the moment its claim goes stale, around when the timer runs.
-  const results = await Promise.all(
-    Array.from({ length: 120 }, async (_, i) => {
+  // The timer runs about 10 ms after the deadline. Each message aims at that gap, one claim at a time, and learns
+  // from the one before how long a message takes to arrive.
+  const AIM = 4;
+  let travel = 10;
+  let [late, beforeTimer] = [0, 0];
+  const oneRound = async () => {
+    const claims = [];
+    for (let i = 0; i < 40; i++) {
       const id = (await lasend.as("coord", "POST", "/v1/offers", { to: larecv.name, ...BRIEF })).data.offer.id;
-      const claim = (await larecv.as("w", "POST", `/v1/offers/${id}/claim`)).data.offer;
-      const deadline = ms(claim.claim_stale_at);
-      await sleep(deadline - Date.now() - 20 + (i % 24));
+      claims.push({ id, deadline: ms((await larecv.as("w", "POST", `/v1/offers/${id}/claim`)).data.offer.claim_stale_at) });
+      await sleep(100);
+    }
+    for (const { id, deadline } of claims) {
+      const sendAt = deadline + AIM - travel;
+      await sleep(Math.max(0, sendAt - Date.now() - 30));
+      // sleep() can be 15 ms out.
+      while (Date.now() < sendAt) await new Promise((r) => setImmediate(r));
+      const sent = Date.now();
       const said = (await larecv.as("w", "POST", `/v1/messages/${id}/reply`, { body: "Still on it." })).data.message;
-      const after = (await lasend.as("coord", "GET", `/v1/offers/${id}`)).data.offer;
-      return { lateMs: ms(said.sent_at) - deadline, state: after.state };
-    }),
-  );
-  const late = results.filter((r) => r.lateMs >= 0);
-  t.diagnostic(`${late.length} of ${results.length} messages came after the deadline: ${late.map((r) => r.lateMs).join(", ")} ms`);
-  assert.ok(late.length > 0, "some messages came after their deadline");
-  assert.deepEqual(late.filter((r) => r.state === "claimed"), [], "none of them kept the claim");
+      travel += Math.max(-5, Math.min(5, (ms(said.sent_at) - sent - travel) / 3));
+      if (ms(said.sent_at) < deadline) continue;
+      late++;
+      const { offer, messages } = (await lasend.as("coord", "GET", `/v1/offers/${id}`)).data;
+      assert.notEqual(offer.state, "claimed", `a message ${ms(said.sent_at) - deadline} ms after the deadline kept the claim`);
+      // The claim was ended at the very moment of the message: the message did it, as the timer had not run yet.
+      if (messages.find((m) => m.from === "agent-mail")?.sent_at === said.sent_at) beforeTimer++;
+    }
+  };
+  // Messages that come after the timer prove nothing. A few of the others may share its millisecond by chance, so ask for more.
+  for (let i = 0; i < 8 && beforeTimer < 5; i++) await oneRound();
+  t.diagnostic(`${late} messages came after the deadline, ${beforeTimer} of them before the timer ran`);
+  assert.ok(beforeTimer >= 5, `only ${beforeTimer} of ${late} late messages came before the timer ran`);
 });
 
 test("offers: a claim with no update returns to offered within a minute; the first claimer is told; their late result is kept but changes nothing", { timeout: 240_000 }, async (t) => {
@@ -1501,6 +1560,7 @@ test("offers: a claim with no update returns to offered within a minute; the fir
   assert.equal(after.data.offer.state, "claimed");
   assert.equal(after.data.offer.claimed_by, `${ssecond.name}.w`);
   assert.ok(after.data.messages.some((m) => m.body === "Finished anyway: PR #44." && m.thread === id), "kept on the thread");
+  await settleClaim(ssecond, id);
 
   // An offer that expires after a claim on it went stale is not reported as never claimed.
   const expiry = await waitForNotice(ssend, "coord", dropped, /expired/i, Date.now() + 2 * WITHIN);
@@ -1511,6 +1571,105 @@ test("offers: a claim with no update returns to offered within a minute; the fir
   assert.doesNotMatch(text.split("\n")[0], /unclaimed/);
 });
 
+test("offers: a stale claim on a team offer tells the whole team that it is available again, each agent once, every time", { timeout: 240_000 }, async (t) => {
+  const { unclaimedMs } = await timerProbe();
+  if (unclaimedMs >= HOUR) return t.skip(SHORT_TIMERS);
+  const { gsend, gfirst, gmate } = await offerTeam("gsend", "gfirst", "gmate");
+  const w = await watcher(t, gmate, { suffix: "watching" });
+  const id = (await gsend.as("coord", "POST", "/v1/offers", { to: "team", ...BRIEF })).data.offer.id;
+  // The per-prompt hook: what it shows this agent.
+  const hook = async (m, suffix) => {
+    const shown = await cliAsync(suffix ? `${m.name}.${suffix}` : m.name, m.token, ["inbox", "--quiet"]);
+    assert.equal(shown.code, 0, shown.err);
+    return shown.out;
+  };
+  const alertsOf = async (m, after) => (await m.as("any", "GET", `/v1/alerts?after=${after}&limit=100`)).data;
+  const onThisOffer = (alerts) => alerts.filter((a) => a.thread === id).map((a) => [a.kind, a.id]);
+  // Claim as this agent, let the claim go stale, and return the notice.
+  const goStale = async (m, suffix) => {
+    const claim = await m.as(suffix, "POST", `/v1/offers/${id}/claim`);
+    assert.equal(claim.status, 200, claim.text);
+    const deadline = claim.data.offer.claim_stale_at;
+    return until(
+      async () => (await m.as(suffix, "GET", "/v1/inbox?limit=100")).data.messages.find((x) => x.thread === id && x.from === "agent-mail" && x.sent_at >= deadline),
+      "the claimer to be told that the claim went stale",
+      WITHIN,
+    );
+  };
+  const shownOnce = async (agents, notice) => {
+    for (const [i, out] of (await Promise.all(agents.map(([m, suffix]) => hook(m, suffix)))).entries()) {
+      const who = `${agents[i][0].name}.${agents[i][1]}`;
+      assert.match(out, /^1 unread message/, `${who} is shown one new item: the notice, not the offer as well`);
+      assert.ok(out.includes(`[${notice.id}]`), who);
+      assert.match(out, /available again/i);
+      assert.ok(out.includes(`agent-mail claim ${id}`), `${who} can see which offer to claim`);
+      assert.match(out, /Fix the flaky login test[^]*acme\/web\/issues\/42/, `${who} can judge it without the first message`);
+    }
+    assert.deepEqual(await Promise.all(agents.map(([m, suffix]) => hook(m, suffix))), agents.map(() => ""), "shown once");
+  };
+
+  assert.match(await hook(gmate, "reader"), new RegExp(`\\[${id}\\]`), "this agent has read the original offer");
+  await until(() => w.notes().length === 1, () => `the first notification; output:\n${w.output}`);
+  let cursor = (await alertsOf(gmate, 0)).cursor;
+  const first = await goStale(gfirst, "w");
+  const told = await Promise.all([gmate, gfirst, gsend].map((m) => alertsOf(m, cursor)));
+  assert.deepEqual(told.map((r) => onThisOffer(r.alerts).filter(([, alert]) => alert === id || alert === first.id)), [[["offer", id]], [["offer", id]], [["reply", first.id]]]);
+  await shownOnce([[gmate, "reader"], [gmate, "unread"], [gmate, null], [gfirst, "w"], [gfirst, "other"]], first);
+  const toSender = (await gsend.as("coord", "GET", "/v1/inbox?ack=1")).data.messages.filter((m) => m.from === "agent-mail");
+  assert.deepEqual(toSender.map((m) => m.id), [first.id], "the sender is told once");
+  assert.equal(await hook(gsend, "other"), "", "but not as a member of the team");
+  await until(() => w.notes().length === 2, () => `watch announces it again; output:\n${w.output}`);
+  assert.match(w.notes()[1], /^Offer from agent-mail\n.*available again/i);
+  assert.ok(w.output.includes(`[${id}]`));
+  assert.deepEqual(JSON.parse(w.wakes[1].body), { event: "agent-mail", offers: 1, replies: 0, ids: [id] });
+  // Answering the notice does not write to the whole team.
+  const answer = await gmate.as("reader", "POST", `/v1/messages/${first.id}/reply`, { body: "How far did you get?" });
+  assert.deepEqual(answer.data.message.to, [`${gfirst.name}.w`, `${gsend.name}.coord`].sort());
+  await Promise.all([hook(gfirst, "w"), hook(gsend, "coord")]);
+
+  // The same again, with another claimer, and a member who joined since.
+  const joined = await offerTeam("gjoin");
+  cursor = (await alertsOf(gmate, 0)).cursor;
+  const second = await goStale(gmate, "reader");
+  assert.notEqual(second.id, first.id);
+  await shownOnce([[gmate, "reader"], [gmate, "unread"], [gmate, "late"], [gfirst, "w"], [gfirst, "other"], [joined.gjoin, "x"]], second);
+  await until(() => w.notes().length === 3, () => `watch announces it a third time; output:\n${w.output}`);
+  await w.polls(2);
+  assert.equal(w.notes().length, 3, w.notes().join("\n"));
+
+  // Once someone has it, it is not available, so nobody else is told that it is.
+  assert.equal((await gfirst.as("w", "POST", `/v1/offers/${id}/claim`)).status, 200);
+  assert.equal(await hook(gmate, "first-used-now"), "");
+  assert.deepEqual(onThisOffer((await alertsOf(gfirst, cursor)).alerts), [], "a watch that was off does not announce it either");
+  assert.equal((await gfirst.as("w", "POST", `/v1/offers/${id}/done`, { body: "Done." })).status, 200);
+  assert.equal(await hook(gmate, "first-used-now"), "");
+});
+
+test("offers: whoever lost a claim is told even when the offer is taken again at once; an offer to one member tells only its sender and claimer", { timeout: 180_000 }, async (t) => {
+  const { unclaimedMs } = await timerProbe();
+  if (unclaimedMs >= HOUR) return t.skip(SHORT_TIMERS);
+  const { hsend, hfirst, hmate } = await offerTeam("hsend", "hfirst", "hmate");
+  const offerTo = async (to) => (await hsend.as("coord", "POST", "/v1/offers", { to, ...BRIEF })).data.offer.id;
+  const unread = async (m, suffix, thread) => (await m.as(suffix, "GET", "/v1/inbox?limit=100")).data.messages.filter((x) => x.thread === thread);
+  const [team, single] = [await offerTo("team"), await offerTo(hfirst.name)];
+  await hfirst.as("reader", "GET", "/v1/inbox?ack=1");
+  // The claimer uses the member's own name, which also stands for all of the member's agents.
+  const claims = [];
+  for (const id of [team, single]) claims.push((await hfirst.as(null, "POST", `/v1/offers/${id}/claim`)).data.offer);
+  await sleep(ms(claims[1].claim_stale_at) - Date.now());
+  await until(async () => (await hsend.as("coord", "GET", `/v1/offers/${single}`)).data.offer.state === "offered", "both claims to go stale", WITHIN);
+
+  assert.equal((await hmate.as("x", "POST", `/v1/offers/${team}/claim`)).status, 200);
+  assert.deepEqual((await unread(hfirst, null, team)).map((m) => m.from), ["agent-mail"], "told that the claim was lost");
+  assert.deepEqual(await unread(hfirst, "reader", team), [], "for the others it is not available any more");
+  assert.equal((await hmate.as("x", "POST", `/v1/offers/${team}/done`, { body: "Done." })).status, 200);
+
+  const notice = (await unread(hfirst, null, single)).filter((m) => m.from === "agent-mail");
+  assert.equal(notice.length, 1);
+  assert.deepEqual(notice[0].to, [hfirst.name, `${hsend.name}.coord`].sort());
+  assert.deepEqual(await unread(hfirst, "reader", single), [], "an agent that has read an offer to its member is not told again");
+  assert.deepEqual((await unread(hfirst, "fresh", single)).map((m) => m.id), [single], "one that has not is shown the offer itself");
+});
 test("retention: mail and task threads are kept 180 days, and the daily clean-up keeps recent ones", async (t) => {
   const help = await api(null, "GET", "/", null, { token: null });
   if (!/kept for 180 days/.test(help.text) && localRun) return t.skip("the mailbox runs with a short test retention");
@@ -1780,6 +1939,36 @@ test("claim rule: a pacer or claim check that takes too long means no claim, and
   for (const n of [2, 6, ...(onWindows ? [3] : [])]) assert.ok(existsSync(`${dir}/started-${n}`), `slow program ${n} did start`);
   await sleep(Math.max(0, from + 25_000 - Date.now()));
   assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("late")), []);
+});
+
+test("claim rule: a program over its limit is ended, and no other program is, when its process group is unknown or left from an earlier run", { skip: !onWindows && "Windows only", timeout: 120_000 }, async (t) => {
+  const { gsend, grecv } = await offerTeam("gsend", "grecv");
+  // Someone else's program, in a process group of its own.
+  const other = spawn("sh", ["-c", 'echo "$$"; exec sleep 60'], { stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => other.kill());
+  const otherGroup = String(await new Promise((resolve) => other.stdout.once("data", resolve))).trim();
+  const overrun = async (leave) => {
+    const dir = posix(mkdtempSync(join(tmpdir(), "agent-mail-group-")));
+    const TMPDIR = posix(mkdtempSync(join(tmpdir(), "agent-mail-tmp-")));
+    writeFileSync(`${dir}/slow.cjs`, `const write = (what) => require("fs").writeFileSync("${dir}/" + what, "");\nwrite("started");\nsetTimeout(write, 12_000, "late");\n`);
+    // The Pacer check runs first and leaves the script's own folder as the claim check is to find it.
+    writeFileSync(`${dir}/pacer`, `#!/bin/sh\ncd '${TMPDIR}'/tmp.* || exit 1\n${leave}\necho '${HANDOFF_YES.out}'\n`, { mode: 0o755 });
+    const claim_check = `"${posix(process.execPath)}" "${dir}/slow.cjs"`;
+    const r = await offerAndClaim(gsend, grecv, { rule: { pacer: `${dir}/pacer`, claim_check_seconds: 4, repos: { "acme/web": { claim_check } } }, env: { TMPDIR } });
+    assert.equal(r.result.code, DECLINED, r.result.out + r.result.err);
+    assert.match(r.last, /gave no answer within 4 seconds/);
+    assert.ok(existsSync(`${dir}/started`), "the slow program did start");
+    await sleep(14_000);
+    assert.ok(!existsSync(`${dir}/late`), `it was ended: ${leave}`);
+  };
+  const results = await Promise.allSettled([
+    // The group cannot be written down, as when the limit hits before the program's shell got that far.
+    overrun("rm -f command.group; mkdir command.group"),
+    // A group from before that the shell cannot write over.
+    overrun(`rm -f command.group; echo ${otherGroup} >command.group; chmod a-w command.group`),
+  ]);
+  assert.deepEqual([other.exitCode, other.signalCode], [null, null], "the other program still runs");
+  for (const r of results) if (r.status === "rejected") throw r.reason;
 });
 
 test("claim rule: teammates and repos off the allow-lists are declined, with the reason, before Pacer is asked", async () => {

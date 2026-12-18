@@ -115,9 +115,20 @@ export function offerStateFilter(raw: unknown): "open" | "all" {
 /** An offer's `to` in words. */
 export const offeredTo = (to: string): string => (to === WHOLE_TEAM ? "the whole team" : to);
 
+type OfferText = Omit<OfferInput, "to"> & { to: string };
+
 /** The body of the message that opens an offer's thread. */
-export function offerMessageBody(o: Omit<OfferInput, "to"> & { to: string }): string {
-  const lines = [`Task offer for ${offeredTo(o.to)}.`, "", o.brief, ""];
+export function offerMessageBody(o: OfferText): string {
+  return offerText(`Task offer for ${offeredTo(o.to)}.`, o);
+}
+
+/** What tells people an offer is free to claim again. It repeats the offer, as some may not have seen it before. */
+export function offerAgainBody(o: OfferText & { id: string }): string {
+  return offerText(`Available again to ${offeredTo(o.to)}. To take it: agent-mail claim ${o.id}`, o);
+}
+
+function offerText(opening: string, o: OfferText): string {
+  const lines = [opening, "", o.brief, ""];
   lines.push(`Repo: ${o.repo} · Size: ${o.size} · Provider: ${o.provider}${o.model ? ` (model ${o.model})` : ""}`);
   lines.push(o.link ? `Issue-linked: work from ${o.link}; this brief is only a note.` : "Brief-only: no GitHub issue or pull request is linked.");
   return lines.join("\n");

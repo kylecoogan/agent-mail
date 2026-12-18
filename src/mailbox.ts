@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  offerAgainBody,
   offerMessageBody,
   offerSubject,
   MAILBOX_SENDER,
@@ -30,7 +31,7 @@ export interface AgentInfo {
   unread: number;
 }
 
-/** An offer or a reply that arrived for a member, without its body. `to` holds only that member's agents. */
+/** An offer (`id` is the offer's) or a reply that arrived for a member, without its body. `to` holds only that member's agents. */
 export interface Alert {
   id: string;
   kind: "offer" | "reply";
@@ -80,7 +81,9 @@ type MessageRow = {
 };
 
 const MESSAGE_COLUMNS = `m.id, m.thread_id, m.sender, m.subject, m.body, m.reply_to, m.created_at,
-  (SELECT group_concat(recipient, ',') FROM deliveries WHERE message_id = m.id) AS recipients`;
+  (SELECT group_concat(name, ',') FROM (
+     SELECT recipient AS name FROM deliveries WHERE message_id = m.id
+     UNION SELECT member FROM offer_deliveries WHERE message_id = m.id)) AS recipients`;
 
 type AgentRow = { name: string; last_seen: number; about: string };
 
@@ -88,22 +91,27 @@ type AgentRow = { name: string; last_seen: number; about: string };
 export const memberOf = (agent: string): string => agent.split(".")[0];
 
 /**
- * The messages in an agent's inbox (?1; ?2 is its member) and when that agent read each: what was sent to the
- * agent itself, plus the offers made to its member, which each of the member's agents reads for itself. An offer
- * is delivered to the member's own name; `offer_reads` holds when the member's other agents read it. An offer
- * nobody is free to claim any more is not new mail, so only an agent that read it still has it.
+ * The unread messages in an agent's inbox (?1; ?2 is its member): what was sent to the agent itself, plus what
+ * announces an offer to its member, which each of the member's agents reads for itself (`offer_reads`). Only an
+ * offer's latest announcement is new mail, and only while the offer is free to claim. An agent the same message
+ * was sent to directly has it once. Every prompt of every agent asks for this, so it looks only at unread mail
+ * and open offers, never at what was read or has ended.
  */
+const UNREAD_ITEMS = `
+  SELECT message_id, read_at FROM deliveries WHERE recipient = ?1 AND read_at IS NULL
+  UNION ALL
+  SELECT d.message_id, NULL AS read_at
+  FROM offers o CROSS JOIN offer_deliveries d ON d.message_id = o.announcement AND d.member = ?2
+  WHERE o.state = 'offered'
+    AND NOT EXISTS (SELECT 1 FROM offer_reads r WHERE r.message_id = d.message_id AND r.agent = ?1)
+    AND NOT EXISTS (SELECT 1 FROM deliveries p WHERE p.message_id = d.message_id AND p.recipient = ?1)`;
+
+/** All the messages in an agent's inbox, and when that agent read each. An offer it read stays, also once it ended. */
 const INBOX_ITEMS = `
-  SELECT d.message_id, d.read_at FROM deliveries d
-  WHERE d.recipient = ?1
-    AND (d.read_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM offers o WHERE o.id = d.message_id AND o.state != 'offered'))
+  SELECT message_id, read_at FROM deliveries WHERE recipient = ?1 AND read_at IS NOT NULL
   UNION ALL
-  SELECT r.message_id, r.read_at FROM offer_reads r WHERE r.agent = ?1
-  UNION ALL
-  SELECT o.id AS message_id, NULL AS read_at
-  FROM offers o CROSS JOIN deliveries d ON d.message_id = o.id AND d.recipient = ?2
-  WHERE o.state = 'offered' AND ?1 != ?2
-    AND NOT EXISTS (SELECT 1 FROM offer_reads r WHERE r.message_id = o.id AND r.agent = ?1)`;
+  SELECT message_id, read_at FROM offer_reads WHERE agent = ?1
+  UNION ALL ${UNREAD_ITEMS}`;
 
 /**
  * A member name can pass to someone else: removed, then added again. `FORMER_MARK` cannot occur in a name, so
@@ -130,6 +138,8 @@ type OfferRow = {
   offered_at: number;
   updated_at: number;
   deadline: number | null;
+  /** The message that last told people the offer is free: the one that opened it, or a notice that it is free again. */
+  announcement: string;
 };
 
 /** The sender's member, the target member, and for team offers every member. */
@@ -255,17 +265,24 @@ export class Mailbox extends DurableObject {
         earlier_claimers TEXT NOT NULL DEFAULT '',
         offered_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
-        deadline INTEGER
+        deadline INTEGER,
+        announcement TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_offers_deadline ON offers (deadline) WHERE deadline IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_offers_offered ON offers (offered_at);
       CREATE INDEX IF NOT EXISTS idx_offers_state ON offers (state);
+      -- Announcements of an offer, for all of a member's agents. Mail to one agent is in deliveries.
+      CREATE TABLE IF NOT EXISTS offer_deliveries (
+        message_id TEXT NOT NULL,
+        member TEXT NOT NULL,
+        PRIMARY KEY (message_id, member)
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS offer_reads (
         agent TEXT NOT NULL,
         message_id TEXT NOT NULL,
         read_at INTEGER NOT NULL,
         PRIMARY KEY (agent, message_id)
-      );
+      ) WITHOUT ROWID;
     `);
   }
 
@@ -275,6 +292,14 @@ export class Mailbox extends DurableObject {
   private offerRow(id: string, member: string): OfferRow | null {
     const row = this.sql.exec<OfferRow>(`SELECT * FROM offers WHERE id = ?`, id).toArray()[0];
     return row && offerVisible(row, member) ? row : null;
+  }
+
+  /** The whole team, as an offer from this member sees it: every registered member but the sender. */
+  private teamOf(sender: string): string[] {
+    return this.sql
+      .exec<{ name: string }>(`SELECT name FROM members WHERE name != ? ORDER BY name`, sender)
+      .toArray()
+      .map((r) => r.name);
   }
 
   async createOffer(from: string, input: OfferInput): Promise<Result<{ offer: Offer; message: Message }>> {
@@ -289,25 +314,23 @@ export class Mailbox extends DurableObject {
       }
       to = [input.to];
     } else {
-      to = this.sql
-        .exec<{ name: string }>(`SELECT name FROM members WHERE name != ? ORDER BY name`, sender)
-        .toArray()
-        .map((r) => r.name);
+      to = this.teamOf(sender);
       if (to.length === 0) return fail(400, "There are no other members to offer to yet.");
     }
     const target = input.to ?? WHOLE_TEAM;
     const message = this.insert(
       from,
-      to,
+      [],
       offerSubject(input.brief),
       offerMessageBody({ ...input, to: target }),
       null,
       null,
       now,
+      to,
     );
     this.sql.exec(
-      `INSERT INTO offers (id, sender, sender_member, target, brief, link, repo, size, provider, model, state, offered_at, updated_at, deadline)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'offered', ?11, ?11, ?12)`,
+      `INSERT INTO offers (id, sender, sender_member, target, brief, link, repo, size, provider, model, state, offered_at, updated_at, deadline, announcement)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'offered', ?11, ?11, ?12, ?1)`,
       message.id,
       from,
       sender,
@@ -325,11 +348,14 @@ export class Mailbox extends DurableObject {
     return { ok: true, offer: this.offerById(message.id), message };
   }
 
-  /** Post a message on an offer's thread, as a reply to the offer; `label` goes in front of the offer's subject. Whoever posts has seen the offer. */
-  private postOnOffer(row: OfferRow, from: string, to: string[], label: string, body: string, now: number): Message {
+  /**
+   * Post a message on an offer's thread, as a reply to the offer; `label` goes in front of the offer's subject.
+   * Whoever posts has seen the offer. With `members`, it goes to all of their agents too.
+   */
+  private postOnOffer(row: OfferRow, from: string, to: string[], label: string, body: string, now: number, members: string[] = []): Message {
     const subject = this.sql.exec<{ subject: string }>(`SELECT subject FROM messages WHERE id = ?`, row.id).toArray()[0]?.subject ?? "";
-    this.markRead(from, [row.id], now);
-    return this.insert(from, to, `${label} · ${subject}`, body, row.id, row.id, now);
+    this.markRead(from, [row.announcement], now);
+    return this.insert(from, to, `${label} · ${subject}`, body, row.id, row.id, now, members);
   }
 
   /**
@@ -361,12 +387,12 @@ export class Mailbox extends DurableObject {
     return { ok: true, offer: this.offerById(id), message };
   }
 
-  /** The recipients of the message that opened the offer. */
+  /** The members the offer was made to. */
   private offerAudience(row: OfferRow): string[] {
     return this.sql
-      .exec<{ recipient: string }>(`SELECT recipient FROM deliveries WHERE message_id = ? ORDER BY recipient`, row.id)
+      .exec<{ member: string }>(`SELECT member FROM offer_deliveries WHERE message_id = ? ORDER BY member`, row.id)
       .toArray()
-      .map((r) => r.recipient);
+      .map((r) => r.member);
   }
 
   /**
@@ -434,7 +460,7 @@ export class Mailbox extends DurableObject {
   /**
    * Apply the offer deadlines that have passed: an unclaimed offer expires, and a claim
    * with no update from its claimer returns to offered. Each change leaves a notice on
-   * the offer's thread. The alarm runs this at the earliest deadline; reads and claims
+   * the offer's thread; a team offer that returned is announced to the whole team again. The alarm runs this at the earliest deadline; reads and claims
    * also run it, so a late alarm never shows a stale state.
    */
   private applyDueTimers(now: number): number {
@@ -455,21 +481,25 @@ export class Mailbox extends DurableObject {
         // Only offered and claimed offers have a deadline, and a claimed one has its claimer.
         const claimer = row.claimer!;
         const earlier = [...new Set([...row.earlier_claimers.split(",").filter(Boolean), row.claimer_member!])].join(",");
-        this.sql.exec(
-          `UPDATE offers SET state = 'offered', claimer = NULL, claimer_member = NULL, claimed_at = NULL,
-             earlier_claimers = ?1, deadline = ?2, updated_at = ?3 WHERE id = ?4`,
-          earlier,
-          now + this.timers.unclaimedMs,
-          now,
-          row.id,
-        );
-        this.postOnOffer(
+        const lost = `${claimer}'s claim had no message from ${row.claimer_member} on this thread by ${deadline}, so the offer returned to offered and others may claim it. A result posted now is kept on the thread but does not change the offer.`;
+        const toTeam = row.target === null;
+        const notice = this.postOnOffer(
           row,
           MAILBOX_SENDER,
           [...new Set([claimer, row.sender])],
-          "Claim went stale",
-          `${claimer}'s claim had no message from ${row.claimer_member} on this thread by ${deadline}, so the offer returned to offered and others may claim it. A result posted now is kept on the thread but does not change the offer.`,
+          toTeam ? "Available again, a claim went stale" : "Claim went stale",
+          toTeam ? `${lost}\n\n${offerAgainBody({ ...row, to: WHOLE_TEAM })}` : lost,
           now,
+          toTeam ? this.teamOf(row.sender_member) : [],
+        );
+        this.sql.exec(
+          `UPDATE offers SET state = 'offered', claimer = NULL, claimer_member = NULL, claimed_at = NULL,
+             earlier_claimers = ?1, deadline = ?2, updated_at = ?3, announcement = ?4 WHERE id = ?5`,
+          earlier,
+          now + this.timers.unclaimedMs,
+          now,
+          toTeam ? notice.id : row.announcement,
+          row.id,
         );
       }
     }
@@ -539,6 +569,7 @@ export class Mailbox extends DurableObject {
            coalesce((SELECT read_at FROM deliveries WHERE message_id = m.id AND recipient = ?1),
              (SELECT read_at FROM offer_reads WHERE message_id = m.id AND agent = ?1)) AS read_at,
            (EXISTS (SELECT 1 FROM deliveries WHERE message_id = m.id AND recipient = ?1)
+             OR EXISTS (SELECT 1 FROM offer_deliveries WHERE message_id = m.id AND member = ?1)
              OR EXISTS (SELECT 1 FROM offer_reads WHERE message_id = m.id AND agent = ?1)) AS mine
          FROM messages m
          WHERE m.thread_id = ?2
@@ -646,6 +677,7 @@ export class Mailbox extends DurableObject {
     const agentColumns = [
       ["messages", "sender"],
       ["deliveries", "recipient"],
+      ["offer_deliveries", "member"],
       ["offer_reads", "agent"],
       ["agents", "name"],
       ["offers", "sender"],
@@ -688,6 +720,7 @@ export class Mailbox extends DurableObject {
     );
   }
 
+  /** Store a message for the agents in `to` and, when it announces an offer, for every agent of `members`. */
   private insert(
     from: string,
     to: string[],
@@ -696,6 +729,7 @@ export class Mailbox extends DurableObject {
     threadId: string | null,
     replyTo: string | null,
     now: number,
+    members: string[] = [],
   ): Message {
     const id = newId();
     const thread = threadId ?? id;
@@ -714,6 +748,9 @@ export class Mailbox extends DurableObject {
       for (const recipient of to) {
         this.sql.exec(`INSERT INTO deliveries (message_id, recipient) VALUES (?, ?)`, id, recipient);
       }
+      for (const member of members) {
+        this.sql.exec(`INSERT INTO offer_deliveries (message_id, member) VALUES (?, ?)`, id, member);
+      }
       // Any message from the claimer's member on a claimed offer's thread is an update: it restarts the stale timer.
       if (threadId) {
         this.sql.exec(
@@ -729,12 +766,20 @@ export class Mailbox extends DurableObject {
       id,
       thread,
       from,
-      to: [...to].sort(),
+      to: [...new Set([...to, ...members])].sort(),
       subject,
       body,
       reply_to: replyTo,
       sent_at: iso(now),
     };
+  }
+
+  /** The agents a message was sent to by name. */
+  private sentTo(id: string): string[] {
+    return this.sql
+      .exec<{ recipient: string }>(`SELECT recipient FROM deliveries WHERE message_id = ?`, id)
+      .toArray()
+      .map((r) => r.recipient);
   }
 
   private unknownAgents(names: string[]): string[] {
@@ -773,9 +818,10 @@ export class Mailbox extends DurableObject {
       return fail(404, `No message ${messageId} in ${from}'s mail.`);
     }
     // On an offer's thread: the sender, the claimer and whoever wrote the message; else the offer's audience.
-    // Nobody reads the mailbox's own name, so an answer to its notice goes to the others who got the notice.
+    // Nobody reads the mailbox's own name, so an answer to its notice goes to the others it was sent to by name:
+    // not to the whole team, when it also announced the offer.
     // Elsewhere: everyone on the original message except the one replying.
-    const wrote = original.from === MAILBOX_SENDER ? original.to : [original.from];
+    const wrote = original.from === MAILBOX_SENDER ? this.sentTo(original.id) : [original.from];
     const audience = offer
       ? [...new Set([offer.sender, offer.claimer, ...wrote])].filter((name): name is string => !!name && name !== from)
       : [...new Set([original.from, ...original.to])].filter((name) => name !== from);
@@ -794,21 +840,22 @@ export class Mailbox extends DurableObject {
   ): Promise<Result<{ messages: Message[]; unread_left: number }>> {
     const now = Date.now();
     this.touch(agent, now);
-    const query = (rest: string) =>
+    const query = (items: string, order: string) =>
       this.sql
         .exec<MessageRow>(
-          `SELECT ${MESSAGE_COLUMNS}, i.read_at FROM (${INBOX_ITEMS}) i JOIN messages m ON m.id = i.message_id ${rest}`,
+          `SELECT ${MESSAGE_COLUMNS}, i.read_at FROM (${items}) i CROSS JOIN messages m ON m.id = i.message_id ORDER BY ${order} LIMIT ?3`,
           agent,
           memberOf(agent),
           options.limit,
         )
         .toArray();
     const rows = options.includeRead
-      ? query(`ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?3`).reverse()
-      : query(`WHERE i.read_at IS NULL ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?3`);
+      ? query(INBOX_ITEMS, "m.created_at DESC, m.rowid DESC").reverse()
+      : query(UNREAD_ITEMS, "m.created_at ASC, m.rowid ASC");
     const messages = rows.map((row) => ({ ...toMessage(row), read: row.read_at != null }));
     const unreadShown = messages.filter((m) => !m.read).map((m) => m.id);
-    const unreadTotal = this.unreadCount(agent);
+    // Fewer than asked for means that these are all.
+    const unreadTotal = rows.length < options.limit ? unreadShown.length : this.unreadCount(agent);
     if (options.markRead) this.markRead(agent, unreadShown, now);
     // Unread mail beyond what this call returned.
     return { ok: true, messages, unread_left: unreadTotal - unreadShown.length };
@@ -817,7 +864,8 @@ export class Mailbox extends DurableObject {
   /**
    * The offers and replies delivered to any of the member's agents after the cursor, oldest first, and the
    * cursor for the next call. With no cursor it starts `sinceSeconds` ago (0: now, so nothing).
-   * Reads only: it neither marks mail read nor counts as the agent checking in.
+   * An offer that is free again after a stale claim is an offer once more, under its own id, unless it was taken
+   * or ended since. Reads only: it neither marks mail read nor counts as the agent checking in.
    */
   async alerts(
     agent: string,
@@ -833,13 +881,17 @@ export class Mailbox extends DurableObject {
         .one().n ?? 0;
     const member = memberOf(agent);
     const rows = this.sql
-      .exec<{ seq: number; id: string; is_offer: number; thread_id: string; sender: string; subject: string; created_at: number; recipients: string }>(
-        `SELECT m.rowid AS seq, m.id, EXISTS (SELECT 1 FROM offers WHERE id = m.id) AS is_offer,
-           m.thread_id, m.sender, m.subject, m.created_at, group_concat(d.recipient, ',') AS recipients
-         FROM messages m JOIN deliveries d ON d.message_id = m.id
-         WHERE m.rowid > ?1 AND (is_offer OR m.reply_to IS NOT NULL) AND d.recipient != m.sender
-           AND (d.recipient = ?2 OR substr(d.recipient, 1, length(?2) + 1) = ?2 || '.')
-         GROUP BY m.rowid ORDER BY m.rowid LIMIT ?3`,
+      .exec<{ seq: number; id: string; thread_id: string; sender: string; subject: string; created_at: number; offered_to: string | null; sent_to: string | null }>(
+        `SELECT * FROM (
+           SELECT m.rowid AS seq, m.id, m.thread_id, m.sender, m.subject, m.created_at, m.reply_to,
+             (SELECT d.member FROM offer_deliveries d WHERE d.message_id = m.id AND d.member = ?2
+                AND (m.id = m.thread_id OR EXISTS (
+                  SELECT 1 FROM offers o WHERE o.id = m.thread_id AND o.announcement = m.id AND o.state = 'offered'))) AS offered_to,
+             (SELECT group_concat(d.recipient, ',') FROM deliveries d WHERE d.message_id = m.id AND d.recipient != m.sender
+                AND (d.recipient = ?2 OR substr(d.recipient, 1, length(?2) + 1) = ?2 || '.')) AS sent_to
+           FROM messages m WHERE m.rowid > ?1)
+         WHERE offered_to IS NOT NULL OR (reply_to IS NOT NULL AND sent_to IS NOT NULL)
+         ORDER BY seq LIMIT ?3`,
         // Row numbers restart once retention has emptied the mailbox; a cursor past the end then starts over.
         after > newest ? 0 : after,
         member,
@@ -849,11 +901,11 @@ export class Mailbox extends DurableObject {
     return {
       ok: true,
       alerts: rows.map((row) => ({
-        id: row.id,
-        kind: row.is_offer ? "offer" : "reply",
+        id: row.offered_to ? row.thread_id : row.id,
+        kind: row.offered_to ? "offer" : "reply",
         thread: row.thread_id,
         from: row.sender,
-        to: row.recipients.split(",").sort(),
+        to: [...new Set([row.offered_to, ...(row.sent_to?.split(",") ?? [])])].filter((name) => name !== null).sort(),
         subject: row.subject,
         sent_at: iso(row.created_at),
       })),
@@ -863,7 +915,7 @@ export class Mailbox extends DurableObject {
 
   private unreadCount(agent: string): number {
     return this.sql
-      .exec<{ n: number }>(`SELECT count(*) AS n FROM (${INBOX_ITEMS}) WHERE read_at IS NULL`, agent, memberOf(agent))
+      .exec<{ n: number }>(`SELECT count(*) AS n FROM (${UNREAD_ITEMS})`, agent, memberOf(agent))
       .one().n;
   }
 
@@ -878,18 +930,16 @@ export class Mailbox extends DurableObject {
         id,
         agent,
       ).rowsWritten;
-      // An offer is delivered to the member; its other agents each keep their own read mark.
-      const offered =
-        agent === member
-          ? 0
-          : this.sql.exec(
-              `INSERT OR IGNORE INTO offer_reads (agent, message_id, read_at)
-               SELECT ?1, o.id, ?2 FROM offers o JOIN deliveries d ON d.message_id = o.id AND d.recipient = ?3 WHERE o.id = ?4`,
-              agent,
-              now,
-              member,
-              id,
-            ).rowsWritten;
+      // An offer's announcement goes to the member; each of its agents keeps its own read mark, unless it got it by name.
+      const offered = this.sql.exec(
+        `INSERT OR IGNORE INTO offer_reads (agent, message_id, read_at)
+         SELECT ?1, d.message_id, ?2 FROM offer_deliveries d WHERE d.message_id = ?4 AND d.member = ?3
+           AND NOT EXISTS (SELECT 1 FROM deliveries WHERE message_id = ?4 AND recipient = ?1)`,
+        agent,
+        now,
+        member,
+        id,
+      ).rowsWritten;
       if (delivered + offered > 0) changed++;
     }
     return changed;
@@ -960,11 +1010,16 @@ export class Mailbox extends DurableObject {
         cutoff,
       );
       this.sql.exec(
+        `DELETE FROM offer_deliveries WHERE message_id IN (SELECT id FROM messages WHERE created_at < ?)`,
+        cutoff,
+      );
+      this.sql.exec(
         `DELETE FROM offer_reads WHERE message_id IN (SELECT id FROM messages WHERE created_at < ?)`,
         cutoff,
       );
       this.sql.exec(`DELETE FROM messages WHERE created_at < ?`, cutoff);
-      const stale = `last_seen < ? AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.recipient = agents.name)`;
+      const stale = `last_seen < ? AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.recipient = agents.name)
+        AND name NOT IN (SELECT member FROM offer_deliveries)`;
       agents = count(`SELECT count(*) AS n FROM agents WHERE ${stale}`);
       this.sql.exec(`DELETE FROM agents WHERE ${stale}`, cutoff);
     });

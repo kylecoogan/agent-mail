@@ -45,7 +45,8 @@ agent-mail: send and read DMs between AI agents
       Wait until mail arrives (default 60 seconds), then show it.
   agent-mail watch
       For people: keep running and show a desktop notification when an offer
-      or a reply arrives for you or any of your agents. Leaves mail unread.
+      or a reply arrives for you or any of your agents, or a team offer is
+      available again after a stale claim. Leaves mail unread.
       Also calls AGENT_MAIL_WAKE_URL if you set it.
   agent-mail offer <member|team> --size small|medium|large
                    --provider Codex|Claude|Gemini [--model fable]
@@ -479,14 +480,16 @@ save_cursor() {
 }
 
 # check_mail: list the offers and replies after $cursor in $tmp/alerts and move $cursor past them.
-# When that fails it sets $problem and returns 1; the next check asks for the same mail again. Before
-# the first check that works there is no cursor, so it asks for what arrived since watch started.
+# When that fails it sets $problem and returns 1; the next check asks for the same mail again. If the very
+# first check fails there is no cursor, so the next ones ask for what arrived since watch started.
 check_mail() {
   # The system may clean up old temporary folders while this runs for weeks.
   [ -d "$tmp" ] || tmp=$(mktemp -d) || { problem="cannot make a temporary folder"; return 1; }
+  asked=$(date +%s)
   since=0
-  # A second more, for the part of a second that `date` leaves out.
-  [ -z "$reported" ] || since=$(($(date +%s) - started + 1))
+  # A second more, for the part of a second that `date` leaves out, and $slack for how long the mailbox
+  # takes to get the question: it counts back from then.
+  [ -z "$reported" ] || since=$((asked - started + 1 + slack))
   [ "$since" -ge 0 ] || since=0
   if [ -n "$cursor" ]; then from="after=$cursor"; else from="since_seconds=$since"; fi
   try_request GET "/v1/alerts?$from" 2>/dev/null || { problem="could not reach $URL"; return 1; }
@@ -498,6 +501,13 @@ check_mail() {
   case $next in
     '' | *[!0-9]*) problem="the answer from $URL is not from a mailbox that supports watch"; return 1 ;;
   esac
+  took=$(($(date +%s) - asked))
+  if [ -z "$cursor" ] && [ -n "$reported" ] && [ "$took" -gt "$slack" ]; then
+    # Slower than allowed for, so it may have left out the first seconds. Ask again, allowing for that.
+    slack=$took
+    check_mail
+    return
+  fi
   tr -d '\000-\010\013-\037\177' <"$tmp/body" >"$tmp/alerts" || { problem="cannot write to $tmp"; return 1; }
   cursor=$next
 }
@@ -519,11 +529,18 @@ do_watch() {
   save_failed=
   reported=
   watching=1
+  slack=0
   started=$(date +%s)
-  echo "Watching for offers and replies to $member and its agents, every $interval s. Ctrl-C stops it."
-  [ -n "$cursor" ] || echo "Mail from before the start is not announced: see agent-mail offers and agent-mail inbox."
+  echo "Starting: asking $URL what is new."
+  watching_note="Watching for offers and replies to $member and its agents, every $interval s. Ctrl-C stops it."
+  [ -n "$cursor" ] || watching_note="$watching_note${newline}Mail from before this is not announced: see agent-mail offers and agent-mail inbox."
   while :; do
-    if check_mail; then
+    checked=1
+    check_mail || checked=
+    # Not before the first check is over: until then, a new offer could still count as from before the start.
+    [ -z "$watching_note" ] || printf '%s\n' "$watching_note"
+    watching_note=
+    if [ -n "$checked" ]; then
       [ -z "$reported" ] || echo "Checking works again."
       reported=
       save_cursor
@@ -707,6 +724,14 @@ const { AGENT_MAIL_RUN: folder, ...env } = process.env;
 const windows = process.platform === "win32";
 const child = spawn("sh", [folder + "/command"], { env, stdio: ["ignore", "inherit", "inherit"], detached: !windows });
 
+function readGroup() {
+  try {
+    return readFileSync(folder + "/command.group", "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
 function killAll() {
   if (!windows) {
     try {
@@ -715,10 +740,17 @@ function killAll() {
     return;
   }
   // Git Bash's programs are not all in one Windows process tree, so end the tree of each one in the script's
-  // process group. Look again after that, for any started meanwhile.
+  // process group. Look again after that, for any started meanwhile. The script writes its group down first
+  // thing; when it has not got that far, only its own tree can be there. Windows gives that process id to no
+  // other program while this one holds on to its child.
   const list = 'for p in /proc/[0-9]*; do [ "$(cat "$p/pgid")" != "$0" ] || cat "$p/winpid"; done 2>/dev/null';
   for (let round = 0; round < 5; round++) {
-    const group = readFileSync(folder + "/command.group", "utf8").trim();
+    const group = readGroup();
+    if (group === "") {
+      spawnSync("taskkill", ["/T", "/F", "/PID", String(child.pid)]);
+      if (readGroup() === "") return;
+      continue;
+    }
     const pids = spawnSync("sh", ["-c", list, group], { encoding: "utf8" }).stdout.split(/\s+/).filter(Boolean);
     if (pids.length === 0) return;
     spawnSync("taskkill", ["/T", "/F", ...pids.flatMap((pid) => ["/PID", pid])]);
@@ -740,7 +772,8 @@ EOF
 # run_bounded SECONDS: run the sh commands on stdin, for at most that long. Sets $code to how they ended, or
 # to "timeout". They get no stdin. Claiming needs node anyway, and sh has no time limit of its own.
 run_bounded() {
-  rm -f "$tmp/timed-out"
+  # A process group left from an earlier run may be another program's by now.
+  rm -f "$tmp/timed-out" "$tmp/command.group" 2>/dev/null
   { printf 'echo "$$" >"$0.group"\n'; cat; } >"$tmp/command"
   bounded_js | AGENT_MAIL_RUN=$tmp node - "$1"
   code=$?
