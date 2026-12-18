@@ -327,12 +327,15 @@ export class Mailbox extends DurableObject {
    *   offer that member's decline is only a note: the offer stays open for the others.
    * - A member whose claim went stale may still post its result: it is kept on the
    *   thread, but the offer's state does not change.
+   * With `unclaimedOnly`, nothing happens unless the offer is still offered: a claim rule's
+   * decline must not undo a claim the member's other agent won while the rule was checked.
    */
   async finishOffer(
     agent: string,
     id: string,
     outcome: "done" | "declined",
     body: string,
+    unclaimedOnly = false,
   ): Promise<Result<{ offer: Offer; message: Message; state_changed: boolean }>> {
     const now = Date.now();
     this.touch(agent, now);
@@ -340,6 +343,9 @@ export class Mailbox extends DurableObject {
     const member = memberOf(agent);
     const row = this.offerRow(id, member);
     if (!row) return fail(404, `No offer ${id} for ${agent}.`);
+    if (unclaimedOnly && row.state !== "offered") {
+      return fail(409, `Offer ${id} is already ${row.state}${row.claimer ? ` by ${row.claimer}` : ""}; nothing changed.`);
+    }
     const label = outcome === "done" ? "Done" : "Declined";
     const notify = [...new Set([row.sender, row.claimer])].filter((n): n is string => !!n && n !== agent);
     const post = (subjectLabel: string) =>
