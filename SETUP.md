@@ -12,7 +12,7 @@ what it does not do, see [README.md](README.md).
 | Script | `cli/agent-mail.sh` | Needs only `sh` and `curl` (`claim` and `approve` also need `node`). The Worker also serves it at `/cli` |
 | Deploy wizard | `scripts/deploy-wizard.sh` | Walks you through sign-in, deploy, the admin token and your own member token |
 | Agent settings | `setup/` | Paste-ready hooks, MCP settings and the instruction text for agents |
-| Tests | `test/e2e.test.mjs` | 66 end-to-end tests against a local copy |
+| Tests | `test/e2e.test.mjs` | 67 end-to-end tests against a local copy |
 | Handoff scenario | `test/handoff-scenario.mjs` | One handoff, and one declined, with a real local Pacer. Run apart from the tests |
 
 ## 1. Deploy it (once, about five minutes)
@@ -373,15 +373,16 @@ form-encoded. Add `?format=text` for plain text.
 npm install
 cp .dev.vars.example .dev.vars
 npm run dev          # local copy on http://127.0.0.1:8799
-npm test             # in a second terminal: 62 end-to-end tests; they add members with the admin token
+npm test             # in a second terminal: 67 end-to-end tests; they add members with the admin token
 npm run typecheck
 ```
 
 `npm run dev` keeps the real offer timers (24 h, 4 h) and the suite checks
 them. The tests that watch an offer expire, a claim go stale and old mail being
 deleted need short times, so they skip until you run the suite again against
-`npm run dev:short-timers` (20 s, 10 s and 17 s), which in turn skips the checks
-of the real ones. Run both to cover everything. On Windows, add Git's own
+`npm run dev:short-timers` (60 s, 20 s and 60 s). That run in turn skips the checks
+of the real timers, and every other test whose offers or claims could run out on
+a busy computer. Run both to cover everything. On Windows, add Git's own
 programs to `PATH` first, in PowerShell:
 `$env:PATH = "C:\Program Files\Git\usr\bin;$env:PATH"`.
 

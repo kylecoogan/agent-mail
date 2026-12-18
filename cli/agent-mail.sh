@@ -740,23 +740,43 @@ function killAll() {
     return;
   }
   // Git Bash's programs are not all in one Windows process tree, so end the tree of each one in the script's
-  // process group. Look again after that, for any started meanwhile. The script writes its group down first
-  // thing; when it has not got that far, only its own tree can be there. Windows gives that process id to no
-  // other program while this one holds on to its child.
-  const list = 'for p in /proc/[0-9]*; do [ "$(cat "$p/pgid")" != "$0" ] || cat "$p/winpid"; done 2>/dev/null';
-  for (let round = 0; round < 5; round++) {
+  // process group. Freeze the group first: a shell that is ended while it starts a program leaves that one
+  // behind, half made and never ending. The group's first shell cannot be frozen, so it starts nothing but
+  // the shell that does the work. Only sh's own commands here: starting a program for each process to look
+  // at takes many seconds on a busy PC, and the programs over their limit run on meanwhile.
+  const freeze = `
+    tries=0
+    while
+      kill -STOP -- "-$0"
+      pids= moving=
+      for p in /proc/[0-9]*; do
+        group=; read group <"$p/pgid"
+        [ "$group" = "$0" ] || continue
+        pid=; read pid <"$p/winpid"
+        pids="$pids $pid"
+        stat=; IFS= read -r stat <"$p/stat"
+        case $p:$stat in "/proc/$0:"* | *") T "*) ;; *) moving=1 ;; esac
+      done
+      tries=$((tries + 1))
+      [ -n "$moving" ] && [ "$tries" -lt 20 ]
+    do sleep 0.1; done 2>/dev/null
+    echo "$pids"`;
+  // Look again after that, until nothing is left. The script writes its group down first thing; when it has
+  // not got that far, only its own tree can be there. Windows gives that process id to no other program while
+  // this one holds on to its child.
+  for (let round = 0; round < 10; round++) {
     const group = readGroup();
     if (group === "") {
       spawnSync("taskkill", ["/T", "/F", "/PID", String(child.pid)]);
       if (readGroup() === "") return;
       continue;
     }
-    const pids = spawnSync("sh", ["-c", list, group], { encoding: "utf8" }).stdout.split(/\s+/).filter(Boolean);
+    const pids = spawnSync("sh", ["-c", freeze, group], { encoding: "utf8" }).stdout.split(/\s+/).filter(Boolean);
     if (pids.length === 0) return;
     spawnSync("taskkill", ["/T", "/F", ...pids.flatMap((pid) => ["/PID", pid])]);
   }
+  console.error("agent-mail: a program that ran over its time limit could not be ended");
 }
-
 child.on("error", () => process.exit(127));
 child.on("exit", (code) => process.exit(code ?? 1));
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => { killAll(); process.exit(1); });
@@ -774,7 +794,9 @@ EOF
 run_bounded() {
   # A process group left from an earlier run may be another program's by now.
   rm -f "$tmp/timed-out" "$tmp/command.group" 2>/dev/null
-  { printf 'echo "$$" >"$0.group"\n'; cat; } >"$tmp/command"
+  cat >"$tmp/command.work"
+  # The work gets a shell of its own, see killAll.
+  printf '%s\n' 'echo "$$" >"$0.group"' '(. "$0.work")' 'exit $?' >"$tmp/command"
   bounded_js | AGENT_MAIL_RUN=$tmp node - "$1"
   code=$?
   [ ! -e "$tmp/timed-out" ] || code=timeout
