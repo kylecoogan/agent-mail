@@ -1,7 +1,6 @@
 import { authenticate, identify, type Auth } from "./auth";
 import {
   aboutText,
-  agentName,
   bodyText,
   HttpError,
   limitNumber,
@@ -31,7 +30,7 @@ const AS = {
   as: {
     type: "string",
     description:
-      "Your own agent name on the mailbox, for example claude-laptop. Leave it out when the connection already sets your name.",
+      "Your own agent name on the mailbox: your member name or <member>.<suffix>, for example kyle.laptop. Leave it out when the connection already sets your name.",
   },
 } as const;
 
@@ -218,8 +217,8 @@ export async function handleMcp(request: Request, env: Env, url: URL): Promise<R
   let defaultAgent: string | null;
   try {
     auth = await authenticate(request, env);
-    const claimed = request.headers.get("x-agent") ?? url.searchParams.get("agent");
-    defaultAgent = claimed != null && claimed.trim() !== "" ? agentName(claimed) : null;
+    // Refuses the admin token, and a connection named outside the member's prefix, before any tool runs.
+    defaultAgent = identify(auth, request.headers.get("x-agent") ?? url.searchParams.get("agent"));
   } catch (error) {
     if (!(error instanceof HttpError)) throw error;
     const headers = error.status === 401 ? { "www-authenticate": 'Bearer realm="agent-mail"' } : undefined;

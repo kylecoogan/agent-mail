@@ -4,25 +4,32 @@
 //   npm run dev        (in one terminal; uses the tokens in .dev.vars)
 //   npm test           (in another)
 //
-// Point them at another mailbox with MAILBOX_URL and MAILBOX_TOKEN.
+// Point them at another mailbox with MAILBOX_URL and MAILBOX_ADMIN_TOKEN. There
+// is no shared token: the suite starts by adding members with the admin token.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 const URL_BASE = (process.env.MAILBOX_URL ?? "http://127.0.0.1:8799").replace(/\/$/, "");
-const TOKEN = process.env.MAILBOX_TOKEN ?? "local-dev-token-0123456789abcdef";
-const PINNED_TOKEN = process.env.MAILBOX_PINNED_TOKEN ?? "sam-pinned-token-0123456789";
+const ADMIN_TOKEN = process.env.MAILBOX_ADMIN_TOKEN ?? "local-dev-admin-token-0123456789abcdef";
+// The values the old shared token and per-agent token had in .dev.vars.example. Both must be refused.
+const OLD_SHARED_TOKEN = "local-dev-token-0123456789abcdef";
+const OLD_PINNED_TOKEN = "sam-pinned-token-0123456789";
 const CLI = fileURLToPath(new URL("../cli/agent-mail.sh", import.meta.url));
 
 // Fresh names each run, so the tests can run again against the same storage.
 const run = Math.random().toString(36).slice(2, 8);
-const name = (role) => `${role}-${run}`;
+
+// Most tests act as agents of one member, `team<run>`, using that member's token.
+let TEAM;
+let TOKEN;
+const name = (role) => `${TEAM}.${role}`;
 
 async function api(agent, method, path, body, { token = TOKEN, headers = {} } = {}) {
   const response = await fetch(URL_BASE + path, {
@@ -62,6 +69,103 @@ function cli(shell, agent, args, { input, env = {} } = {}) {
   return { code: result.status, out: result.stdout, err: result.stderr };
 }
 
+const admin = (method, path, body, { token = ADMIN_TOKEN } = {}) => api(null, method, path, body, { token });
+
+// A fresh member for this run: returns its name and the token issued once.
+async function addMember(role, suffix = run) {
+  const added = await admin("POST", "/v1/admin/members", { name: `${role}${suffix}` });
+  assert.equal(added.status, 201, added.text);
+  return { name: added.data.member.name, token: added.data.token };
+}
+
+before(async () => {
+  const team = await addMember("team");
+  TEAM = team.name;
+  TOKEN = team.token;
+});
+
+test("no shared token: old shared and per-agent token values, and the admin token, cannot use the mailbox", async () => {
+  for (const token of [OLD_SHARED_TOKEN, OLD_PINNED_TOKEN]) {
+    assert.equal((await api("sam", "GET", "/v1/inbox", null, { token })).status, 401, token);
+    assert.equal((await api(null, "POST", "/v1/hello", {}, { token })).status, 401, token);
+    const mcp = await fetch(URL_BASE + "/mcp?agent=sam", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(mcp.status, 401, `MCP with ${token}`);
+    assert.equal((await admin("GET", "/v1/admin/members", null, { token })).status, 401, `admin with ${token}`);
+  }
+  const asAdmin = await api("sam", "GET", "/v1/inbox", null, { token: ADMIN_TOKEN });
+  assert.equal(asAdmin.status, 403, "the admin token manages members only");
+  assert.match(asAdmin.data.error, /member token/);
+});
+
+test("the admin adds a member whose token acts as the member and its dotted names", async () => {
+  const kyle = await addMember("kyle");
+  assert.match(kyle.token, /^am_[A-Za-z0-9_-]{40,}$/);
+  const plain = await api(null, "POST", "/v1/hello", { about: "no name given" }, { token: kyle.token });
+  assert.equal(plain.status, 200, plain.text);
+  assert.equal(plain.data.agent.name, kyle.name, "with no X-Agent the member's own name is used");
+  const dotted = await api(`${kyle.name}.coordinator`, "GET", "/v1/inbox", null, { token: kyle.token });
+  assert.equal(dotted.status, 200, dotted.text);
+  assert.equal(dotted.data.agent, `${kyle.name}.coordinator`);
+
+  assert.equal((await admin("POST", "/v1/admin/members", { name: kyle.name })).status, 409, "names are unique");
+  for (const bad of ["has.dot", "Upper Case", "", "x".repeat(33)]) {
+    assert.equal((await admin("POST", "/v1/admin/members", { name: bad })).status, 400, `member name ${bad}`);
+  }
+  const noAdmin = await admin("POST", "/v1/admin/members", { name: `x${run}` }, { token: kyle.token });
+  assert.equal(noAdmin.status, 401, "a member token cannot manage members");
+});
+
+test("a member token is refused for any name outside its prefix, including another member's", async () => {
+  // `al…` is a prefix of `al…ice` as a string, but not as a member: member names have no dots.
+  const al = await addMember("al");
+  const alice = await addMember("al", `${run}ice`);
+  assert.ok(alice.name.startsWith(al.name));
+  const as = (agent, token) => api(agent, "GET", "/v1/inbox", null, { token });
+
+  assert.equal((await as(`${al.name}.x`, al.token)).status, 200);
+  for (const other of [alice.name, `${alice.name}.x`, `${al.name}x`, `${al.name}-x`, `${al.name}_x`, `x${al.name}`, `${al.name}x.y`]) {
+    const refused = await as(other, al.token);
+    assert.equal(refused.status, 403, `${al.name}'s token acting as ${other}`);
+    assert.match(refused.data.error, new RegExp(`belongs to member ${al.name}`));
+  }
+  for (const other of [al.name, `${al.name}.x`]) {
+    assert.equal((await as(other, alice.token)).status, 403, `${alice.name}'s token acting as ${other}`);
+  }
+  // Sending is checked the same way.
+  const spoofSend = await api(alice.name, "POST", "/v1/messages", { to: al.name, body: "hi" }, { token: al.token });
+  assert.equal(spoofSend.status, 403);
+});
+
+test("the admin lists, rotates and removes members, and old tokens stop working at once", async () => {
+  const dana = await addMember("dana");
+  const list = await admin("GET", "/v1/admin/members");
+  assert.equal(list.status, 200);
+  const entry = list.data.members.find((m) => m.name === dana.name);
+  assert.ok(entry, "the new member is listed");
+  assert.deepEqual(Object.keys(entry).sort(), ["created_at", "name", "token_issued_at"], "no token or hash is listed");
+  assert.ok(!list.text.includes(dana.token));
+  assert.match((await admin("GET", "/v1/admin/members?format=text")).text, new RegExp(`- ${dana.name} · added`));
+
+  const rotated = await admin("POST", `/v1/admin/members/${dana.name}/rotate`);
+  assert.equal(rotated.status, 200, rotated.text);
+  assert.notEqual(rotated.data.token, dana.token);
+  assert.equal((await api(dana.name, "GET", "/v1/inbox", null, { token: dana.token })).status, 401, "rotated-out token");
+  assert.equal((await api(dana.name, "GET", "/v1/inbox", null, { token: rotated.data.token })).status, 200);
+
+  const removed = await admin("DELETE", `/v1/admin/members/${dana.name}`);
+  assert.equal(removed.status, 200, removed.text);
+  assert.equal((await api(dana.name, "GET", "/v1/inbox", null, { token: rotated.data.token })).status, 401, "removed member");
+  assert.ok(!(await admin("GET", "/v1/admin/members")).data.members.some((m) => m.name === dana.name));
+
+  assert.equal((await admin("POST", `/v1/admin/members/${dana.name}/rotate`)).status, 404);
+  assert.equal((await admin("DELETE", `/v1/admin/members/${dana.name}`)).status, 404);
+  assert.equal((await admin("GET", "/v1/admin/members", null, { token: "wrong-token-wrong-token" })).status, 401);
+});
+
 test("public pages need no token", async () => {
   assert.equal((await api(null, "GET", "/healthz", null, { token: null })).text, "ok\n");
   const help = await api(null, "GET", "/", null, { token: null });
@@ -72,12 +176,9 @@ test("public pages need no token", async () => {
   assert.ok(!script.text.includes("\r"), "the served script has LF line endings, whatever checkout it came from");
 });
 
-test("the API refuses a missing or wrong token, and a missing name", async () => {
-  assert.equal((await api("a", "GET", "/v1/inbox", null, { token: null })).status, 401);
-  assert.equal((await api("a", "GET", "/v1/inbox", null, { token: "wrong-token-wrong-token" })).status, 401);
-  const noName = await api(null, "GET", "/v1/inbox");
-  assert.equal(noName.status, 400);
-  assert.match(noName.data.error, /X-Agent/);
+test("the API refuses a missing or wrong token and a bad name", async () => {
+  assert.equal((await api(TEAM, "GET", "/v1/inbox", null, { token: null })).status, 401);
+  assert.equal((await api(TEAM, "GET", "/v1/inbox", null, { token: "wrong-token-wrong-token" })).status, 401);
   assert.equal((await api("Bad Name!", "GET", "/v1/inbox")).status, 400);
 });
 
@@ -164,14 +265,6 @@ test("bad input gets a clear error", async () => {
   assert.equal((await api(a, "GET", "/v1/threads/not-an-id")).status, 400);
   assert.equal((await api(a, "GET", "/v1/nope")).status, 404);
   assert.equal((await api(a, "GET", "/v1/inbox?limit=0")).status, 400);
-});
-
-test("a pinned token can only act as its own agent", async () => {
-  const asSam = await api(null, "POST", "/v1/hello", { about: "the human" }, { token: PINNED_TOKEN });
-  assert.equal(asSam.status, 200);
-  assert.equal(asSam.data.agent.name, "sam");
-  const spoof = await api(name("spoof"), "GET", "/v1/inbox", null, { token: PINNED_TOKEN });
-  assert.equal(spoof.status, 403);
 });
 
 test("agents list shows names, descriptions and unread counts", async () => {
@@ -345,15 +438,21 @@ test("the MCP endpoint works with the official MCP client", async () => {
   await bob.close();
 });
 
-test("MCP: the `as` argument names the agent when the connection does not", async () => {
+test("MCP: the `as` argument names the agent when the connection does not, within the member's prefix", async () => {
   const a = name("mcp-as");
   const anonymous = await mcpClient(null);
-  const missing = await anonymous.callTool({ name: "inbox", arguments: {} });
-  assert.equal(missing.isError, true);
-  assert.match(textOf(missing), /Say which agent you are/);
+  const unnamed = await anonymous.callTool({ name: "hello", arguments: {} });
+  assert.match(textOf(unnamed), new RegExp(`You are ${TEAM} `), "with no name, the member's own name");
   const ok = await anonymous.callTool({ name: "hello", arguments: { as: a, about: "named by argument" } });
   assert.match(textOf(ok), new RegExp(`You are ${a}`));
+  const other = await addMember("mcpother");
+  for (const outside of [other.name, `${other.name}.x`]) {
+    const refused = await anonymous.callTool({ name: "inbox", arguments: { as: outside } });
+    assert.equal(refused.isError, true, outside);
+    assert.match(textOf(refused), /belongs to member/);
+  }
   await anonymous.close();
+  await assert.rejects(mcpClient(`${other.name}.x`), "a connection named outside the prefix is refused");
 });
 
 test("MCP: wrong token is refused before any tool runs", async () => {
@@ -364,4 +463,10 @@ test("MCP: wrong token is refused before any tool runs", async () => {
   });
   assert.equal(response.status, 401);
   assert.equal((await fetch(URL_BASE + "/mcp", { headers: { authorization: `Bearer ${TOKEN}` } })).status, 405);
+  const asAdmin = await fetch(URL_BASE + "/mcp", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${ADMIN_TOKEN}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(asAdmin.status, 403, "the admin token manages members only");
 });

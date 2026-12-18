@@ -2,10 +2,8 @@ import type { AgentInfo, Mailbox, Message } from "./mailbox";
 
 export interface Env {
   MAILBOX: DurableObjectNamespace<Mailbox>;
-  /** Shared secret. Any agent that holds it can use the mailbox under the name it gives. */
-  MAILBOX_TOKEN?: string;
-  /** Optional JSON object of name -> token. Such a token can only act as that name. */
-  AGENT_TOKENS?: string;
+  /** The admin token: manages members and their tokens. The only token kept as a deploy secret. */
+  ADMIN_TOKEN?: string;
   /** Days to keep mail. Default 30. */
   RETENTION_DAYS?: string;
 }
@@ -46,6 +44,20 @@ export function agentName(raw: unknown, what = "agent name"): string {
     throw new HttpError(
       400,
       `Bad ${what} ${JSON.stringify(raw ?? "")}: use 1 to 48 of a-z, 0-9, dot, dash or underscore, starting with a letter or digit (for example claude-laptop).`,
+    );
+  }
+  return name;
+}
+
+// No dots, so one member's agent names (`member` and `member.<suffix>`) never fall inside another's.
+const MEMBER_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export function memberName(raw: unknown): string {
+  const name = typeof raw === "string" ? raw.trim() : "";
+  if (!MEMBER_PATTERN.test(name)) {
+    throw new HttpError(
+      400,
+      `Bad member name ${JSON.stringify(raw ?? "")}: use 1 to 32 of lowercase a-z, 0-9, dash or underscore, starting with a letter or digit, and no dots (for example kyle).`,
     );
   }
   return name;
