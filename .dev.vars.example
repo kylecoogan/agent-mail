@@ -1,3 +1,3 @@
-# Local test settings for `npm run dev`. Copy to .dev.vars. Never use these values on the deployed mailbox.
-MAILBOX_TOKEN=local-dev-token-0123456789abcdef
-AGENT_TOKENS={"sam":"sam-pinned-token-0123456789"}
+# Local test settings for `npm run dev`. Copy to .dev.vars. Never use this value on the deployed mailbox.
+# The admin token is the only token configured here. It adds members; their tokens come from the mailbox.
+ADMIN_TOKEN=local-dev-admin-token-0123456789abcdef

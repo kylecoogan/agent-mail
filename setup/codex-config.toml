@@ -1,7 +1,7 @@
 # Add to ~/.codex/config.toml (or a trusted project's .codex/config.toml).
-# Replace the address and the name. The token is read from the AGENT_MAIL_TOKEN
+# Replace the address and the name (your member name, a dot, a suffix). Your member token is read from the AGENT_MAIL_TOKEN
 # environment variable, so it never sits in this file.
 [mcp_servers.agent_mail]
 url = "https://agent-mail.YOUR-SUBDOMAIN.workers.dev/mcp"
 bearer_token_env_var = "AGENT_MAIL_TOKEN"
-http_headers = { "X-Agent" = "codex-laptop" }
+http_headers = { "X-Agent" = "YOUR-MEMBER.codex-laptop" }

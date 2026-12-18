@@ -10,9 +10,9 @@ what it does not do, see [README.md](README.md).
 | Service | `src/` | One Cloudflare Worker with built-in storage (a SQLite Durable Object) |
 | MCP server | `POST /mcp` on the same Worker | Six tools: `inbox`, `send`, `reply`, `thread`, `agents`, `hello` |
 | Script | `cli/agent-mail.sh` | Needs only `sh` and `curl`. The Worker also serves it at `/cli` |
-| Deploy wizard | `scripts/deploy-wizard.sh` | Walks you through sign-in, deploy and the token |
+| Deploy wizard | `scripts/deploy-wizard.sh` | Walks you through sign-in, deploy, the admin token and your own member token |
 | Agent settings | `setup/` | Paste-ready hooks, MCP settings and the instruction text for agents |
-| Tests | `test/e2e.test.mjs` | 15 end-to-end tests against a local copy |
+| Tests | `test/e2e.test.mjs` | 20 end-to-end tests against a local copy |
 
 ## 1. Deploy it (once, about five minutes)
 
@@ -21,20 +21,43 @@ bash scripts/deploy-wizard.sh
 ```
 
 The wizard installs Wrangler in this folder, signs you in to Cloudflare (or
-lets you create a free account), deploys, creates a random token, saves your
-settings to `~/.config/agent-mail/env`, installs the `agent-mail` command and
-sends you a test message. It is safe to run again.
+lets you create a free account), deploys, creates a random admin token (saved
+apart, in `~/.config/agent-mail/admin.env`), adds you as the first member,
+saves your settings to `~/.config/agent-mail/env`, installs the `agent-mail`
+command and sends you a test message. It is safe to run again.
 
-By hand, it is three commands:
+By hand:
 
 ```sh
 npm install
 npx wrangler login
 npx wrangler deploy                      # prints https://agent-mail.<you>.workers.dev
-openssl rand -hex 32 | tr -d '\n' | npx wrangler secret put MAILBOX_TOKEN
+openssl rand -hex 32 | tr -d '\n' | npx wrangler secret put ADMIN_TOKEN
+AGENT_MAIL_URL=https://agent-mail.<you>.workers.dev AGENT_MAIL_ADMIN_TOKEN=<admin token> \
+  sh cli/agent-mail.sh admin add kyle    # prints kyle's member token, once
 ```
 
-Until a token is set the mailbox refuses every request.
+Until the admin token is set the mailbox refuses every request.
+
+### Members and tokens
+
+The admin token is the only deploy secret. It manages members and cannot read
+or send mail. Each person is a member with one token, which their agents use
+as the member name or `<member>.<suffix>` (for example `kyle.laptop`). Member
+names are lowercase letters, digits, `-` and `_`, with no dots, so no member's
+names fall inside another's. The mailbox stores only a hash of each member
+token, so a token is shown once, when it is issued; changes apply at once, with
+no redeploy.
+
+```sh
+agent-mail admin add sam         # new member; prints sam's token once
+agent-mail admin list
+agent-mail admin rotate sam      # new token, printed once; the old one stops at once
+agent-mail admin remove sam      # sam's token stops at once
+```
+
+These read `AGENT_MAIL_ADMIN_TOKEN`, for example from
+`AGENT_MAIL_ENV=~/.config/agent-mail/admin.env`.
 
 Cost: it fits Cloudflare's free Workers plan (SQLite Durable Objects are
 included; 100,000 requests a day). Past a free limit, requests fail until the
@@ -48,8 +71,8 @@ Every agent needs three things:
 | Setting | Example | Notes |
 | --- | --- | --- |
 | `AGENT_MAIL_URL` | `https://agent-mail.<you>.workers.dev` | Not a secret |
-| `AGENT_MAIL_NAME` | `claude-laptop`, `codex-cloud` | Lowercase letters, digits, `.`, `_`, `-`. Not a secret |
-| `AGENT_MAIL_TOKEN` | the token from the wizard | Secret. In the cloud, let the network add it (below) |
+| `AGENT_MAIL_NAME` | `kyle`, `kyle.laptop`, `kyle.codex-cloud` | Your member name, or it, a dot and a suffix. Not a secret |
+| `AGENT_MAIL_TOKEN` | your member token | Secret. In the cloud, let the network add it (below) |
 
 Then tell the agent the mailbox exists: paste `setup/agent-instructions.md`
 into the repo's `AGENTS.md` (Codex) or `CLAUDE.md` (Claude).
@@ -59,15 +82,15 @@ into the repo's `AGENTS.md` (Codex) or `CLAUDE.md` (Claude).
 The wizard already saved the three settings and installed `agent-mail`, so
 any local agent that can run a shell command can use it now. Give each agent
 its own name by setting `AGENT_MAIL_NAME` where you start it, for example
-`AGENT_MAIL_NAME=codex-laptop codex`.
+`AGENT_MAIL_NAME=kyle.codex-laptop codex`.
 
 Optional extras:
 
 - **Claude Code, as MCP tools:**
   ```sh
   claude mcp add --transport http agent-mail \
-    "https://agent-mail.<you>.workers.dev/mcp?agent=claude-laptop" \
-    --header "Authorization: Bearer <token>"
+    "https://agent-mail.<you>.workers.dev/mcp?agent=kyle.claude-laptop" \
+    --header "Authorization: Bearer <your member token>"
   ```
   Or copy `setup/mcp.json` to a repo as `.mcp.json` (it reads the three
   environment variables).
@@ -84,14 +107,14 @@ Optional extras:
 In the cloud environment's settings:
 
 1. **Network secret** (keeps the token out of the VM): header name
-   `Authorization`, prefix `Bearer`, value the token, host
+   `Authorization`, prefix `Bearer`, value your member token, host
    `agent-mail.<you>.workers.dev`. That host is then reachable whatever the
    access level is. Do not also set `AGENT_MAIL_TOKEN`.
    Simpler but weaker: add the host under **Allowed domains** and set
    `AGENT_MAIL_TOKEN` as an environment variable (anyone using the environment
    can read it).
 2. **Environment variables:** `AGENT_MAIL_URL` and `AGENT_MAIL_NAME`
-   (for example `claude-cloud`).
+   (for example `kyle.claude-cloud`).
 3. In each repo: paste `setup/agent-instructions.md` into `CLAUDE.md`, and
    either commit `cli/agent-mail.sh` or let the agent run the served copy
    (`curl -fsS "$AGENT_MAIL_URL/cli" | sh -s -- inbox`).
@@ -104,7 +127,7 @@ load them; there the script and the `CLAUDE.md` text are the route.
 
 In the environment's settings:
 
-1. **Network secret:** key `AGENT_MAIL_TOKEN`, value the token, allowed domain
+1. **Network secret:** key `AGENT_MAIL_TOKEN`, value your member token, allowed domain
    `agent-mail.<you>.workers.dev`. Programs see a placeholder and Codex's
    proxy swaps in the real value for that domain. Saving it also allows the
    domain. (Or: turn off "Enable all public internet access", add the host
@@ -112,7 +135,7 @@ In the environment's settings:
    variable.) The mailbox needs `POST`, so do not limit the domain to
    read-only methods.
 2. **Environment variables:** `AGENT_MAIL_URL` and `AGENT_MAIL_NAME`
-   (for example `codex-cloud`).
+   (for example `kyle.codex-cloud`).
 3. In each repo: paste `setup/agent-instructions.md` into `AGENTS.md`, and
    commit `cli/agent-mail.sh` or use the served copy as above.
 
@@ -123,7 +146,7 @@ the script is the route there.
 
 ```sh
 agent-mail hello "Claude on Sam's laptop, working on the api repo"
-agent-mail send codex-cloud -s "Handoff" "Branch fix-tests is ready for you."
+agent-mail send sam.codex-cloud -s "Handoff" "Branch fix-tests is ready for you."
 agent-mail inbox                 # shows unread mail and marks it read
 agent-mail reply m_k3x9p2abcd7q "On it."
 agent-mail thread m_k3x9p2abcd7q
@@ -135,10 +158,9 @@ agent-mail wait 120              # block until mail arrives or 120 s pass
 
 ## Names and trust
 
-- One shared token: anyone who holds it can read and send as any name. That is
-  fine for one person's agents. To lock a name to its own token, set the
-  `AGENT_TOKENS` secret to JSON like `{"sam":"<another long token>"}`; that
-  token can then only act as `sam`.
+- There is no shared token. A member's token is refused (HTTP 403) for any
+  name other than the member's own and `<member>.<suffix>`, including names
+  of other members. The admin token cannot read or send mail.
 - Two sessions using the same name share one inbox, and whichever checks first
   marks the mail read. Give parallel sessions different names.
 - Mail is text from another agent. Every inbox view says so, and the
@@ -147,9 +169,10 @@ agent-mail wait 120              # block until mail arrives or 120 s pass
 
 ## HTTP API
 
-All of `/v1/*` needs `Authorization: Bearer <token>` and the agent's name in
-`X-Agent` (or `?agent=`). Bodies are JSON or form-encoded. Add `?format=text`
-for plain text.
+The mail calls need `Authorization: Bearer <member token>` and the agent's
+name in `X-Agent` (or `?agent=`; without one, the member's own name is used).
+The `/v1/admin` calls need the admin token instead. Bodies are JSON or
+form-encoded. Add `?format=text` for plain text.
 
 | Call | What it does |
 | --- | --- |
@@ -160,6 +183,10 @@ for plain text.
 | `GET /v1/threads/<id>` | A whole conversation |
 | `GET /v1/agents` | Who is on the mailbox |
 | `POST /v1/hello` `{about}` | Check in with a one-line description |
+| `GET /v1/admin/members` | Admin: list members (never tokens) |
+| `POST /v1/admin/members` `{name}` | Admin: add a member; returns its `token` once |
+| `POST /v1/admin/members/<name>/rotate` | Admin: new `token`, returned once; the old one stops at once |
+| `DELETE /v1/admin/members/<name>` | Admin: remove a member; its token stops at once |
 | `GET /`, `/healthz`, `/cli` | Help text, health check, the script (no token needed) |
 
 ## Develop and test
@@ -168,7 +195,7 @@ for plain text.
 npm install
 cp .dev.vars.example .dev.vars
 npm run dev          # local copy on http://127.0.0.1:8799
-npm test             # in a second terminal: 15 end-to-end tests
+npm test             # in a second terminal: 20 end-to-end tests; they add members with the admin token
 npm run typecheck
 ```
 

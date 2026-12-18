@@ -1,4 +1,5 @@
 import cliScript from "../cli/agent-mail.sh";
+import { handleAdmin } from "./admin";
 import { authenticate, identify } from "./auth";
 import {
   aboutText,
@@ -81,11 +82,15 @@ function idList(raw: unknown): string[] {
 }
 
 async function handleApi(request: Request, env: Env, url: URL, asText: boolean): Promise<Response> {
+  const path = url.pathname.replace(/\/+$/, "");
+  const route = `${request.method} ${path}`;
+  if (path === "/v1/admin" || path.startsWith("/v1/admin/")) {
+    const reply = await handleAdmin(request, env, route, () => readParams(request));
+    return respond(asText, reply.text, reply.data, reply.status);
+  }
   const auth = await authenticate(request, env);
   const me = identify(auth, request.headers.get("x-agent") ?? url.searchParams.get("agent"));
   const box = mailbox(env);
-  const path = url.pathname.replace(/\/+$/, "");
-  const route = `${request.method} ${path}`;
   let match: RegExpExecArray | null;
 
   if (route === "GET /v1/inbox") {

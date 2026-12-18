@@ -266,34 +266,55 @@ write_env AGENT_MAIL_URL "$AGENT_MAIL_URL"
 pause
 
 # ── 4 ─────────────────────────────────────────────────────────────────────
-stage "Set the mailbox token"
-say "Every agent sends this one token. Anyone who holds it can read and send"
-say "mail under any name, so treat it like a password."
-current_token=$(_existing AGENT_MAIL_TOKEN || true)
-if [[ -n "$current_token" ]] && ! confirm "A token is already saved. Replace it with a new one? (Agents using the old one stop working.)"; then
-  AGENT_MAIL_TOKEN="$current_token"
-  note "Keeping the saved token."
+stage "Set the admin token"
+say "The admin token adds and removes team members and issues their tokens."
+say "It is the only token Cloudflare keeps as a secret. It cannot read or send"
+say "mail. Keep it like a password, apart from the settings your agents read."
+# Kept in its own file, not in the settings file every local agent reads.
+ADMIN_FILE="$(dirname "$ENV_FILE")/admin.env"
+agents_env="$ENV_FILE"
+ENV_FILE="$ADMIN_FILE"
+current_admin=$(_existing AGENT_MAIL_ADMIN_TOKEN || true)
+if [[ -n "$current_admin" ]] && ! confirm "An admin token is already saved. Replace it with a new one?"; then
+  AGENT_MAIL_ADMIN_TOKEN="$current_admin"
+  note "Keeping the saved admin token."
 else
   if command -v openssl >/dev/null 2>&1; then
-    AGENT_MAIL_TOKEN=$(openssl rand -hex 32)
+    AGENT_MAIL_ADMIN_TOKEN=$(openssl rand -hex 32)
   else
-    AGENT_MAIL_TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    AGENT_MAIL_ADMIN_TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
   fi
-  note "Generated a new random token."
+  note "Generated a new random admin token."
 fi
-if ! printf '%s' "$AGENT_MAIL_TOKEN" | npx wrangler secret put MAILBOX_TOKEN; then
+if ! printf '%s' "$AGENT_MAIL_ADMIN_TOKEN" | npx wrangler secret put ADMIN_TOKEN; then
   warn "Cloudflare did not take the token. Deploy first (stage 3), then run this wizard again."
   exit 1
 fi
-write_env AGENT_MAIL_TOKEN "$AGENT_MAIL_TOKEN"
+write_env AGENT_MAIL_ADMIN_TOKEN "$AGENT_MAIL_ADMIN_TOKEN"
+write_env AGENT_MAIL_URL "$AGENT_MAIL_URL"
+ENV_FILE="$agents_env"
 pause
 
 # ── 5 ─────────────────────────────────────────────────────────────────────
-stage "Name this computer and install the command"
-say "Each agent has a name. This one is the default for this computer, for"
-say "example your own first name, so agents can write to you."
-ask AGENT_MAIL_NAME "Name to use on this computer (a-z, 0-9, dashes):"
-write_env AGENT_MAIL_NAME "$AGENT_MAIL_NAME"
+stage "Add yourself as a member and install the command"
+say "Each person is a member with one token. Their agents use the member name"
+say "or <member>.<suffix>, for example kyle or kyle.laptop."
+ask AGENT_MAIL_MEMBER "Your member name (a-z, 0-9, - and _, no dots):"
+admin_cli() { AGENT_MAIL_URL="$AGENT_MAIL_URL" AGENT_MAIL_ADMIN_TOKEN="$AGENT_MAIL_ADMIN_TOKEN" sh cli/agent-mail.sh admin "$@"; }
+if added=$(admin_cli add "$AGENT_MAIL_MEMBER" 2>&1); then
+  AGENT_MAIL_TOKEN=$(printf '%s\n' "$added" | sed -n 's/^.*Token: \(am_[A-Za-z0-9_-]*\).*$/\1/p')
+elif [[ "$added" == *"already a member"* ]] && confirm "$AGENT_MAIL_MEMBER is already a member. Issue a new token for this computer? (The old one stops working.)"; then
+  AGENT_MAIL_TOKEN=$(admin_cli rotate "$AGENT_MAIL_MEMBER" | sed -n 's/^.*token for .*: \(am_[A-Za-z0-9_-]*\).*$/\1/p' || true)
+else
+  printf '%s\n' "$added"
+  AGENT_MAIL_TOKEN=""
+fi
+if [[ -n "$AGENT_MAIL_TOKEN" ]]; then
+  write_env AGENT_MAIL_TOKEN "$AGENT_MAIL_TOKEN"
+else
+  warn "No member token was issued; the saved one, if any, is kept."
+fi
+write_env AGENT_MAIL_NAME "$AGENT_MAIL_MEMBER"
 if confirm "Copy the agent-mail command to ~/.local/bin so every local agent can run it?"; then
   mkdir -p "$HOME/.local/bin"
   cp cli/agent-mail.sh "$HOME/.local/bin/agent-mail"
@@ -317,9 +338,11 @@ else
   warn "The check failed. A new token can take a few seconds to apply. Try: agent-mail inbox"
 fi
 printf '\n'
-say "Next, give each cloud environment two things (SETUP.md, 'Set up each agent'):"
-step "Allowed domain:  ${AGENT_MAIL_URL#https://}"
-step "The token, as a network secret for that domain. It is saved in:"
+say "Next (SETUP.md, 'Set up each agent'):"
+step "Add each teammate:  AGENT_MAIL_ENV=$ADMIN_FILE agent-mail admin add <name>"
+note "  and send them the token it prints, privately. It is shown only once."
+step "Give each of your cloud environments the allowed domain ${AGENT_MAIL_URL#https://}"
+step "and your member token as a network secret for that domain. It is saved in:"
 note "  $ENV_FILE"
 pause "Press Enter to finish"
 

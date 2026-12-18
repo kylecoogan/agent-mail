@@ -1,0 +1,69 @@
+import { authenticateAdmin, newToken, tokenHash } from "./auth";
+import { HttpError, mailbox, memberName, unwrap, type Env } from "./core";
+import type { MemberInfo } from "./mailbox";
+
+// Member management, for the admin token only. A member's token is shown once,
+// when it is issued or rotated; the mailbox keeps only its hash.
+
+const TOKEN_NOTE = "Save it now: the mailbox keeps only a hash and cannot show it again.";
+
+type Reply = { status: number; text: string; data: unknown };
+
+const when = (iso: string): string => iso.slice(0, 16).replace("T", " ") + " UTC";
+
+function renderMembers(members: MemberInfo[]): string {
+  if (members.length === 0) return "No members yet. Add one with: POST /v1/admin/members {\"name\": \"...\"}";
+  const lines = [`${members.length} member${members.length === 1 ? "" : "s"}:`];
+  for (const m of members) lines.push(`- ${m.name} · added ${when(m.created_at)} · token issued ${when(m.token_issued_at)}`);
+  return lines.join("\n");
+}
+
+export async function handleAdmin(
+  request: Request,
+  env: Env,
+  route: string,
+  readParams: () => Promise<Record<string, unknown>>,
+): Promise<Reply> {
+  await authenticateAdmin(request, env);
+  const box = mailbox(env);
+  let match: RegExpExecArray | null;
+
+  if (route === "GET /v1/admin/members") {
+    const result = unwrap(await box.listMembers());
+    return { status: 200, text: renderMembers(result.members), data: { members: result.members } };
+  }
+
+  if (route === "POST /v1/admin/members") {
+    const name = memberName((await readParams()).name);
+    const token = newToken();
+    const result = unwrap(await box.addMember(name, await tokenHash(token)));
+    return {
+      status: 201,
+      text: `Added member ${name}. Token: ${token}\n${TOKEN_NOTE}`,
+      data: { member: result.member, token },
+    };
+  }
+
+  if ((match = /^POST \/v1\/admin\/members\/([^/]+)\/rotate$/.exec(route))) {
+    const name = memberName(decodeURIComponent(match[1]));
+    const token = newToken();
+    const result = unwrap(await box.rotateMember(name, await tokenHash(token)));
+    return {
+      status: 200,
+      text: `New token for ${name}: ${token}\nThe old token no longer works. ${TOKEN_NOTE}`,
+      data: { member: result.member, token },
+    };
+  }
+
+  if ((match = /^DELETE \/v1\/admin\/members\/([^/]+)$/.exec(route))) {
+    const name = memberName(decodeURIComponent(match[1]));
+    const result = unwrap(await box.removeMember(name));
+    return {
+      status: 200,
+      text: `Removed member ${name}; its token no longer works.`,
+      data: { removed: result.removed },
+    };
+  }
+
+  throw new HttpError(404, `No such admin endpoint: ${route}. GET / lists them.`);
+}

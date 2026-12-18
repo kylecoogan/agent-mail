@@ -21,6 +21,13 @@ export interface AgentInfo {
   unread: number;
 }
 
+/** A team member as the admin sees it. Never includes a token or its hash. */
+export interface MemberInfo {
+  name: string;
+  created_at: string;
+  token_issued_at: string;
+}
+
 export type Result<T> = ({ ok: true } & T) | { ok: false; status: number; error: string };
 
 const fail = (status: number, error: string): { ok: false; status: number; error: string } => ({
@@ -103,7 +110,76 @@ export class Mailbox extends DurableObject {
         last_seen INTEGER NOT NULL,
         about TEXT NOT NULL DEFAULT ''
       );
+      CREATE TABLE IF NOT EXISTS members (
+        name TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        token_issued_at INTEGER NOT NULL
+      );
     `);
+  }
+
+  // ---------- members: only token hashes are stored, never tokens ----------
+
+  /** The member a token hash belongs to, or null. */
+  async memberFor(tokenHash: string): Promise<string | null> {
+    const row = this.sql
+      .exec<{ name: string }>(`SELECT name FROM members WHERE token_hash = ?`, tokenHash)
+      .toArray()[0];
+    return row ? row.name : null;
+  }
+
+  async addMember(name: string, tokenHash: string): Promise<Result<{ member: MemberInfo }>> {
+    const now = Date.now();
+    if (this.sql.exec(`SELECT 1 FROM members WHERE name = ?`, name).toArray().length > 0) {
+      return fail(409, `${name} is already a member. Rotate its token instead.`);
+    }
+    this.sql.exec(
+      `INSERT INTO members (name, token_hash, created_at, token_issued_at) VALUES (?1, ?2, ?3, ?3)`,
+      name,
+      tokenHash,
+      now,
+    );
+    return { ok: true, member: { name, created_at: iso(now), token_issued_at: iso(now) } };
+  }
+
+  async listMembers(): Promise<Result<{ members: MemberInfo[] }>> {
+    const rows = this.sql
+      .exec<{ name: string; created_at: number; token_issued_at: number }>(
+        `SELECT name, created_at, token_issued_at FROM members ORDER BY name`,
+      )
+      .toArray();
+    return {
+      ok: true,
+      members: rows.map((r) => ({
+        name: r.name,
+        created_at: iso(r.created_at),
+        token_issued_at: iso(r.token_issued_at),
+      })),
+    };
+  }
+
+  /** Replace a member's token; the old one stops working at once. */
+  async rotateMember(name: string, tokenHash: string): Promise<Result<{ member: MemberInfo }>> {
+    const now = Date.now();
+    const changed = this.sql.exec(
+      `UPDATE members SET token_hash = ?, token_issued_at = ? WHERE name = ?`,
+      tokenHash,
+      now,
+      name,
+    ).rowsWritten;
+    if (changed === 0) return fail(404, `No member ${name}.`);
+    const row = this.sql
+      .exec<{ created_at: number }>(`SELECT created_at FROM members WHERE name = ?`, name)
+      .one();
+    return { ok: true, member: { name, created_at: iso(row.created_at), token_issued_at: iso(now) } };
+  }
+
+  /** Remove a member; its token stops working at once. Its mail stays until retention removes it. */
+  async removeMember(name: string): Promise<Result<{ removed: string }>> {
+    const changed = this.sql.exec(`DELETE FROM members WHERE name = ?`, name).rowsWritten;
+    if (changed === 0) return fail(404, `No member ${name}.`);
+    return { ok: true, removed: name };
   }
 
   /** Record that an agent checked in. Throttled so polling costs few writes. */
