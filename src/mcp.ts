@@ -82,7 +82,7 @@ const TOOLS = [
     name: "reply",
     title: "Reply to a message",
     description:
-      "Answer a message by its id. The reply goes to everyone else on that message and stays in its thread.",
+      "Answer a message by its id. The reply goes to everyone else on that message and stays in its thread. On a task offer's thread it goes to the offer's sender, its claimer and whoever wrote the message.",
     inputSchema: {
       type: "object",
       properties: {

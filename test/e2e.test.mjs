@@ -11,6 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { before, test } from "node:test";
@@ -24,6 +25,8 @@ const ADMIN_TOKEN = process.env.MAILBOX_ADMIN_TOKEN ?? "local-dev-admin-token-01
 const OLD_SHARED_TOKEN = "local-dev-token-0123456789abcdef";
 const OLD_PINNED_TOKEN = "sam-pinned-token-0123456789";
 const CLI = fileURLToPath(new URL("../cli/agent-mail.sh", import.meta.url));
+
+const onWindows = process.platform === "win32";
 
 // Fresh names each run, so the tests can run again against the same storage.
 const run = Math.random().toString(36).slice(2, 8);
@@ -281,7 +284,7 @@ function stateContains(needle) {
   return found;
 }
 
-test("member tokens are stored only as hashes and never logged", { skip: !localRun && "needs a local wrangler dev" }, async () => {
+test("member tokens are stored only as hashes, and are not in wrangler's local traces", { skip: !localRun && "needs a local wrangler dev" }, async () => {
   const kim = await addMember("kim");
   const rotated = (await admin("POST", `/v1/admin/members/${kim.name}/rotate`)).data.token;
   // Use both tokens, including a refused one, so any request logging would have seen them.
@@ -298,6 +301,75 @@ test("member tokens are stored only as hashes and never logged", { skip: !localR
     if (hashFiles.length === 0) await new Promise((r) => setTimeout(r, 250));
   }
   assert.ok(hashFiles.some((f) => f.includes("Mailbox")), "the hash is in the mailbox's storage, so the scan looks in the right place");
+});
+
+async function freePort() {
+  const server = createTcpServer();
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  const { port } = server.address();
+  await new Promise((closed) => server.close(closed));
+  return port;
+}
+
+// A mailbox of its own, so that all it prints can be read.
+test("the mailbox's log output never holds a token, whether it works, is refused or is malformed", { skip: !localRun && "needs a local wrangler dev", timeout: 180_000 }, async (t) => {
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), "agent-mail-log-"));
+  const adminToken = `made-up-admin-${run}`;
+  writeFileSync(join(dir, "vars"), `ADMIN_TOKEN=${adminToken}\n`);
+  const url = `http://127.0.0.1:${await freePort()}`;
+  const wrangler = spawn(
+    process.execPath,
+    [
+      ...[join(root, "node_modules", "wrangler", "bin", "wrangler.js"), "dev", "--ip", "127.0.0.1", "--port", new URL(url).port],
+      ...["--inspector-port", String(await freePort()), "--persist-to", join(dir, "state"), "--env-file", join(dir, "vars")],
+      "--show-interactive-dev-session=false",
+    ],
+    {
+      cwd: root,
+      detached: !onWindows,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, WRANGLER_SEND_METRICS: "false", WRANGLER_REGISTRY_PATH: join(dir, "registry"), WRANGLER_LOG_PATH: join(dir, "logs") },
+    },
+  );
+  let printed = "";
+  for (const stream of [wrangler.stdout, wrangler.stderr]) stream.setEncoding("utf8").on("data", (text) => (printed += text));
+  t.after(async () => {
+    const gone = new Promise((resolve) => wrangler.once("close", resolve));
+    if (wrangler.exitCode !== null) return;
+    if (onWindows) spawnSync("taskkill", ["/PID", String(wrangler.pid), "/T", "/F"]);
+    else process.kill(-wrangler.pid, "SIGKILL");
+    await gone;
+  });
+  await until(() => fetch(`${url}/healthz`).then((r) => r.ok, () => false), () => `the second mailbox; output:\n${printed}`);
+
+  const call = (method, path, token, body, agent) =>
+    fetch(url + path, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...(agent ? { "x-agent": agent } : {}) },
+      body,
+    });
+  const issued = async (path, body) => (await (await call("POST", path, adminToken, body)).json()).token;
+  const first = await issued("/v1/admin/members", '{"name":"lee"}');
+  const second = await issued("/v1/admin/members/lee/rotate");
+  assert.ok(first && second);
+  const statuses = [];
+  for (const [token, path, body, agent] of [
+    [second, "/v1/messages", '{"to":"lee.x","body":"hello"}'],
+    [second, "/v1/messages", "{not json"],
+    [second, "/v1/messages", '{"to":"lee.x","body":"hello"}', "sam"],
+    [second, "/mcp", '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'],
+    [first, "/v1/messages", '{"to":"lee.x","body":"hello"}'],
+    [first, "/mcp", '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'],
+    [`${adminToken}-wrong`, "/v1/admin/members", '{"name":"sam"}'],
+    [adminToken, "/v1/messages", '{"to":"lee.x","body":"hello"}'],
+  ]) statuses.push((await call("POST", path, token, body, agent)).status);
+  assert.deepEqual(statuses, [201, 400, 403, 200, 401, 401, 401, 403]);
+
+  // The clean-up's own line shows that what the Worker logs does arrive here.
+  assert.equal((await fetch(`${url}/cdn-cgi/local/scheduled`)).status, 200);
+  await until(() => /purge:/.test(printed), () => `the clean-up's log line; output:\n${printed}`, 30_000);
+  for (const token of [adminToken, first, second]) assert.ok(!printed.includes(token), `a token was printed:\n${printed}`);
 });
 
 test("public pages need no token", async () => {
@@ -559,6 +631,43 @@ test("the script refuses a name or message id that would change the address it a
     assert.equal(r.code, 2, `${command}: ${r.out}${r.err}`);
     assert.match(r.err, /not a message id/);
   }
+});
+
+// The wizard with stand-ins for npm and npx, so that nothing is installed, signed in to or deployed.
+test("the deploy wizard saves a member name only once the mailbox has accepted it", { skip: !localRun && "needs the local admin token", timeout: 120_000 }, async () => {
+  const wizard = fileURLToPath(new URL("../scripts/deploy-wizard.sh", import.meta.url));
+  const runWizard = (memberAnswers) => {
+    const home = mkdtempSync(join(tmpdir(), "agent-mail-wizard-"));
+    for (const [tool, script] of [["npm", "exit 0"], ["npx", 'case "$*" in *whoami*) echo "You are logged in" ;; *"secret put"*) cat >/dev/null ;; *) exit 1 ;; esac']]) {
+      writeFileSync(join(home, tool), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    }
+    writeFileSync(join(home, "admin.env"), `AGENT_MAIL_ADMIN_TOKEN='${ADMIN_TOKEN}'\n`);
+    const answers = [
+      ...["", "", ""], // start, build tools, signed in
+      ...["n", URL_BASE, ""], // no deploy; the address
+      ...["n", ""], // keep the saved admin token
+      ...memberAnswers,
+      ...["n", "", ""], // do not install the command; done
+    ];
+    const r = spawnSync("bash", [wizard], {
+      input: answers.join("\n") + "\n",
+      encoding: "utf8",
+      env: { PATH: home + delimiter + process.env.PATH, HOME: home, NO_PROXY: "127.0.0.1,localhost", AGENT_MAIL_ENV: join(home, "env") },
+    });
+    return { code: r.status, out: r.stdout + r.stderr, saved: readFileSync(join(home, "env"), "utf8") };
+  };
+
+  const refused = runWizard(["kyle?x", "n"]);
+  assert.equal(refused.code, 0, refused.out);
+  assert.match(refused.out, /kyle\?x is not a member name/);
+  assert.doesNotMatch(refused.saved, /AGENT_MAIL_(NAME|TOKEN)=/);
+
+  const member = `wiz${run}`;
+  const retried = runWizard(["team", "y", member]);
+  assert.equal(retried.code, 0, retried.out);
+  assert.match(retried.saved, new RegExp(`^AGENT_MAIL_NAME='${member}'$`, "m"));
+  assert.match(retried.saved, /^AGENT_MAIL_TOKEN='am_/m);
+  assert.match(retried.out, /the mailbox answered/);
 });
 
 test("the script reads its settings file when the environment is empty", async () => {
@@ -1614,8 +1723,6 @@ test("claim rule: the settings file can name the rule, like every other setting"
   const result = await cliAsync(`${srecv.name}.laptop`, srecv.token, ["claim", id], { env: { AGENT_MAIL_ENV: `${setup.dir}/env` } });
   assert.equal(result.code, CLAIMED, result.out + result.err);
 });
-
-const onWindows = process.platform === "win32";
 
 test("claim rule: on Windows a pacer.cmd works, by path and where Pacer installs it", { skip: !onWindows && "Windows only" }, async () => {
   const { wsend, wrecv } = await offerTeam("wsend", "wrecv");
