@@ -1507,12 +1507,22 @@ test("offers: a claimer's message after the deadline does not revive the claim, 
   const { id } = (await first.ask("POST", "/v1/offers", sender, JSON.stringify({ to: "claimer", ...BRIEF }))).offer;
   const deadline = ms((await first.ask("POST", `/v1/offers/${id}/claim`, claimer)).offer.claim_stale_at);
   await first.stop();
-  assert.ok(Date.now() < deadline, "the mailbox stopped before the timer could run");
   // wrangler keeps the alarms in files of their own, next to the mailbox's storage.
   const objects = join(dir, "state", "v3", "do", "agent-mail-Mailbox");
   const alarms = readdirSync(objects).filter((f) => f.startsWith("metadata.sqlite"));
   assert.ok(alarms.length > 0, "wrangler's alarms are where this test expects them");
-  for (const file of alarms) rmSync(join(objects, file));
+  // Windows refuses this until the mailbox's last program, which ends a moment after wrangler, has let go of the files.
+  const removed = (file) => {
+    try {
+      rmSync(join(objects, file), { force: true });
+      return true;
+    } catch (error) {
+      if (!["EPERM", "EBUSY"].includes(error.code)) throw error;
+      return false;
+    }
+  };
+  for (const file of alarms) await until(() => removed(file), `the stopped mailbox to let go of ${file}`);
+  assert.ok(Date.now() < deadline, "the mailbox stopped before the timer could run");
 
   const second = await start();
   await sleep(deadline + 1000 - Date.now());
