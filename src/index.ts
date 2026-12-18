@@ -24,7 +24,7 @@ import {
 } from "./core";
 import { helpText } from "./help";
 import { handleMcp } from "./mcp";
-import { offerInput, offerStateFilter, renderOffer, renderOffers, resultText } from "./offers";
+import { offeredTo, offerInput, offerStateFilter, renderOffer, renderOffers } from "./offers";
 
 export { Mailbox } from "./mailbox";
 
@@ -155,7 +155,7 @@ async function handleApi(request: Request, env: Env, url: URL, asText: boolean):
     const result = unwrap(await box.createOffer(me, offerInput(params)));
     return respond(
       asText,
-      `Offered ${result.offer.id} to ${result.offer.to === "team" ? "the whole team" : result.offer.to}; it expires unclaimed ${result.offer.expires_at}.`,
+      `Offered ${result.offer.id} to ${offeredTo(result.offer.to)}; it expires unclaimed ${result.offer.expires_at}.`,
       { offer: result.offer, message: result.message },
       201,
     );
@@ -180,13 +180,15 @@ async function handleApi(request: Request, env: Env, url: URL, asText: boolean):
   if ((match = /^POST \/v1\/offers\/([^/]+)\/(done|decline)$/.exec(route))) {
     const outcome = match[2] === "done" ? "done" : "declined";
     const params = await readParams(request);
-    const body = resultText(params.body, outcome === "done" ? "result" : "reason");
+    const body = bodyText(params.body, outcome === "done" ? "result" : "reason");
     const unclaimedOnly = outcome === "declined" && truthy(params.unclaimed_only);
     const result = unwrap(await box.finishOffer(me, messageId(match[1]), outcome, body, unclaimedOnly));
     const o = result.offer;
     const text = result.state_changed
       ? `Offer ${o.id} is ${o.state}; ${result.message.to.join(", ")} will see it on the thread.`
-      : `Kept your message on ${o.id}'s thread; the offer stays ${o.state}.`;
+      : result.repeated
+        ? `You already passed on ${o.id} for that reason, so nothing new was sent; the offer stays ${o.state}.`
+        : `Kept your message on ${o.id}'s thread; the offer stays ${o.state}.`;
     return respond(asText, text, { offer: o, message: result.message, state_changed: result.state_changed });
   }
 

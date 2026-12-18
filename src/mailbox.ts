@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import {
   offerMessageBody,
   offerSubject,
-  HUB_NAME,
+  MAILBOX_SENDER,
   WHOLE_TEAM,
   type Offer,
   type OfferInput,
@@ -373,7 +373,8 @@ export class Mailbox extends DurableObject {
    * Finish a claimed offer as done, or decline it, with a message on its thread.
    * - The claimer's member finishes or declines its claim.
    * - The member an offer was made to may decline it while it is still offered. On a team
-   *   offer that member's decline is only a note: the offer stays open for the others.
+   *   offer that member's decline is only a note: the offer stays open for the others. Passing
+   *   again with the same reason posts nothing (`repeated`).
    * - A member whose claim went stale may still post its result: it is kept on the
    *   thread, but the offer's state does not change.
    * With `unclaimedOnly`, nothing happens unless the offer is still offered: a claim rule's
@@ -385,7 +386,7 @@ export class Mailbox extends DurableObject {
     outcome: "done" | "declined",
     body: string,
     unclaimedOnly = false,
-  ): Promise<Result<{ offer: Offer; message: Message; state_changed: boolean }>> {
+  ): Promise<Result<{ offer: Offer; message: Message; state_changed: boolean; repeated?: boolean }>> {
     const now = Date.now();
     this.touch(agent, now);
     await this.settleTimers(now);
@@ -405,8 +406,12 @@ export class Mailbox extends DurableObject {
     else if (outcome === "declined" && row.state === "offered" && row.sender_member !== member) {
       if (row.target === member) next = "declined";
       else {
-        const message = post(`Passed by ${member}, still open`);
-        return { ok: true, offer: toOffer(row), message, state_changed: false };
+        const label = `Passed by ${member}, still open`;
+        // Each of the member's agents may run the same claim rule and get the same no: tell the sender once.
+        const said = this.threadMessages(agent, row.id, true).find(
+          (m) => memberOf(m.from) === member && m.subject.startsWith(label) && m.body === body,
+        );
+        return { ok: true, offer: toOffer(row), message: said ?? post(label), state_changed: false, repeated: !!said };
       }
     } else if (row.sender_member !== member && row.earlier_claimers.split(",").includes(member)) {
       const message = post(`${label} after the claim went stale, offer stays ${row.state}`);
@@ -440,9 +445,16 @@ export class Mailbox extends DurableObject {
       const deadline = iso(row.deadline!);
       if (row.state === "offered") {
         this.sql.exec(`UPDATE offers SET state = 'expired', deadline = NULL, updated_at = ? WHERE id = ?`, now, row.id);
-        this.postOnOffer(row, HUB_NAME, [row.sender], "Expired", `Nobody claimed this offer by ${deadline}, so it expired.`, now);
-      } else if (row.state === "claimed" && row.claimer && row.claimer_member) {
-        const earlier = [...new Set([...row.earlier_claimers.split(",").filter(Boolean), row.claimer_member])].join(",");
+        const earlier = row.earlier_claimers.split(",").filter(Boolean);
+        const why =
+          earlier.length === 0
+            ? `Nobody claimed this offer by ${deadline}, so it expired.`
+            : `The earlier claim by ${earlier.join(", ")} went stale and nobody else took the offer by ${deadline}, so it expired.`;
+        this.postOnOffer(row, MAILBOX_SENDER, [row.sender], "Expired", why, now);
+      } else {
+        // Only offered and claimed offers have a deadline, and a claimed one has its claimer.
+        const claimer = row.claimer!;
+        const earlier = [...new Set([...row.earlier_claimers.split(",").filter(Boolean), row.claimer_member!])].join(",");
         this.sql.exec(
           `UPDATE offers SET state = 'offered', claimer = NULL, claimer_member = NULL, claimed_at = NULL,
              earlier_claimers = ?1, deadline = ?2, updated_at = ?3 WHERE id = ?4`,
@@ -453,14 +465,12 @@ export class Mailbox extends DurableObject {
         );
         this.postOnOffer(
           row,
-          HUB_NAME,
-          [...new Set([row.claimer, row.sender])],
+          MAILBOX_SENDER,
+          [...new Set([claimer, row.sender])],
           "Claim went stale",
-          `${row.claimer}'s claim had no message from ${row.claimer_member} on this thread by ${deadline}, so the offer returned to offered and others may claim it. A result posted now is kept on the thread but does not change the offer.`,
+          `${claimer}'s claim had no message from ${row.claimer_member} on this thread by ${deadline}, so the offer returned to offered and others may claim it. A result posted now is kept on the thread but does not change the offer.`,
           now,
         );
-      } else {
-        this.sql.exec(`UPDATE offers SET deadline = NULL WHERE id = ?`, row.id);
       }
     }
     return due.length;
@@ -752,6 +762,8 @@ export class Mailbox extends DurableObject {
   ): Promise<Result<{ message: Message; never_seen: string[] }>> {
     const now = Date.now();
     this.touch(from, now);
+    // A claim whose deadline has passed is over, even when the timer has not run yet: this message cannot revive it.
+    await this.settleTimers(now);
     const rows = this.sql
       .exec<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM messages m WHERE m.id = ?`, messageId)
       .toArray();
@@ -761,9 +773,11 @@ export class Mailbox extends DurableObject {
       return fail(404, `No message ${messageId} in ${from}'s mail.`);
     }
     // On an offer's thread: the sender, the claimer and whoever wrote the message; else the offer's audience.
+    // Nobody reads the mailbox's own name, so an answer to its notice goes to the others who got the notice.
     // Elsewhere: everyone on the original message except the one replying.
+    const wrote = original.from === MAILBOX_SENDER ? original.to : [original.from];
     const audience = offer
-      ? [...new Set([offer.sender, offer.claimer, original.from])].filter((name): name is string => !!name && name !== from)
+      ? [...new Set([offer.sender, offer.claimer, ...wrote])].filter((name): name is string => !!name && name !== from)
       : [...new Set([original.from, ...original.to])].filter((name) => name !== from);
     if (offer && audience.length === 0) audience.push(...this.offerAudience(offer).filter((name) => name !== from));
     // Replying to a note you sent only to yourself goes back to you.

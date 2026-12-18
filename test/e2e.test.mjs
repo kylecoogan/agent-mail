@@ -166,6 +166,10 @@ test("the admin lists, rotates and removes members, and old tokens stop working 
   assert.equal((await admin("POST", `/v1/admin/members/${dana.name}/rotate`)).status, 404);
   assert.equal((await admin("DELETE", `/v1/admin/members/${dana.name}`)).status, 404);
   assert.equal((await admin("GET", "/v1/admin/members", null, { token: "wrong-token-wrong-token" })).status, 401);
+  for (const [method, path] of [["DELETE", "%"], ["DELETE", "%zz"], ["POST", "%E0%A4/rotate"]]) {
+    const malformed = await admin(method, `/v1/admin/members/${path}`);
+    assert.equal(malformed.status, 400, `${method} ${path}: ${malformed.text}`);
+  }
 });
 
 test("a removed member's mail, threads and offers stay hidden from whoever is added under that name; rotating keeps everything", async () => {
@@ -310,6 +314,27 @@ test("the API refuses a missing or wrong token and a bad name", async () => {
   assert.equal((await api(TEAM, "GET", "/v1/inbox", null, { token: null })).status, 401);
   assert.equal((await api(TEAM, "GET", "/v1/inbox", null, { token: "wrong-token-wrong-token" })).status, 401);
   assert.equal((await api("Bad Name!", "GET", "/v1/inbox")).status, 400);
+  // A suffix is never empty.
+  for (const odd of [`${TEAM}.`, `${TEAM}..x`, `${TEAM}.x.`]) {
+    assert.equal((await api(odd, "GET", "/v1/inbox")).status, 400, odd);
+    assert.equal((await api(TEAM, "POST", "/v1/messages", { to: odd, body: "hi" })).status, 400, `to ${odd}`);
+  }
+  assert.equal((await api(`${TEAM}.a.b`, "GET", "/v1/inbox")).status, 200);
+});
+
+test("the name in ?agent= is checked like the X-Agent header, and the header wins when they disagree", async () => {
+  const other = await addMember("query");
+  const inboxAs = (header, query) => api(header, "GET", `/v1/inbox?agent=${query}`);
+  const byQuery = await inboxAs(null, name("by-query"));
+  assert.deepEqual([byQuery.status, byQuery.data.agent], [200, name("by-query")]);
+  for (const outside of [other.name, `${other.name}.x`]) {
+    const refused = await inboxAs(null, outside);
+    assert.equal(refused.status, 403, outside);
+    assert.match(refused.data.error, /belongs to member/);
+    assert.equal((await inboxAs(outside, name("by-query"))).status, 403, "a good query does not excuse a bad header");
+    const own = await inboxAs(name("by-header"), outside);
+    assert.deepEqual([own.status, own.data.agent], [200, name("by-header")], "the query is ignored when there is a header");
+  }
 });
 
 test("send, inbox, ack, reply and thread over the JSON API", async () => {
@@ -690,6 +715,7 @@ test("offers: an offer to a member is visible to all of that member's agents, an
   const bad = [
     { ...BRIEF, to: orecv.name, provider: "gpt" },
     { ...BRIEF, to: orecv.name, model: "opus" },
+    { ...BRIEF, to: orecv.name, provider: "Codex", model: "fable" },
     { ...BRIEF, to: orecv.name, size: "huge" },
     { ...BRIEF, to: orecv.name, brief: "" },
     { ...BRIEF, to: orecv.name, link: "https://example.com/acme/web/issues/1" },
@@ -839,6 +865,44 @@ test("offers: the result comes back on the offer's thread; done and declined tra
   assert.equal((await drecv.as("worker", "POST", `/v1/offers/${team}/claim`)).status, 200);
   const giveUp = await drecv.as("worker", "POST", `/v1/offers/${team}/decline`, { body: "Blocked on access." });
   assert.equal(giveUp.data.offer.state, "declined");
+});
+
+test("offers: a member passing on a team offer again for the same reason does not tell the sender again", async () => {
+  const { psend, prefuse, pother } = await offerTeam("psend", "prefuse", "pother");
+  const id = (await psend.as("coord", "POST", "/v1/offers", { to: "team", ...BRIEF })).data.offer.id;
+  const pass = (m, suffix, body) => m.as(suffix, "POST", `/v1/offers/${id}/decline`, { body });
+  const first = await pass(prefuse, "laptop", "Not taking handoffs.");
+  const again = await pass(prefuse, "cloud", "Not taking handoffs.");
+  assert.equal(again.status, 200, again.text);
+  assert.deepEqual([again.data.offer.state, again.data.state_changed], ["offered", false]);
+  assert.equal(again.data.message.id, first.data.message.id, "it names the note already there");
+  await pass(prefuse, "laptop", "That repo is not on my list.");
+  await pass(pother, "x", "Not taking handoffs.");
+  const told = (await psend.as("coord", "GET", "/v1/inbox")).data.messages.map((m) => [m.from, m.body]);
+  assert.deepEqual(told, [
+    [`${prefuse.name}.laptop`, "Not taking handoffs."],
+    [`${prefuse.name}.laptop`, "That repo is not on my list."],
+    [`${pother.name}.x`, "Not taking handoffs."],
+  ]);
+});
+
+test("offers: only a message from the claimer's member refreshes a claim", async () => {
+  const { usend, uclaim, umate } = await offerTeam("usend", "uclaim", "umate");
+  const id = (await usend.as("coord", "POST", "/v1/offers", { to: "team", ...BRIEF })).data.offer.id;
+  const staleAt = async () => ms((await usend.as("coord", "GET", `/v1/offers/${id}`)).data.offer.claim_stale_at);
+  const say = async (m, suffix) => {
+    await sleep(50);
+    const said = await m.as(suffix, "POST", `/v1/messages/${id}/reply`, { body: "Any news?" });
+    assert.equal(said.status, 201, said.text);
+  };
+  assert.equal((await uclaim.as("worker", "POST", `/v1/offers/${id}/claim`)).status, 200);
+  const claimed = await staleAt();
+  await say(usend, "coord");
+  assert.equal(await staleAt(), claimed, "the sender's message");
+  await say(umate, "x");
+  assert.equal(await staleAt(), claimed, "another member's message");
+  await say(uclaim, "other");
+  assert.ok((await staleAt()) >= claimed + 100, "any agent of the claiming member");
 });
 
 test("offers: MCP lists and reads offers but has no claim tool; HTTP claim works", async () => {
@@ -1159,7 +1223,7 @@ const SHORT_TIMERS = "needs the mailbox started with npm run dev:short-timers";
 const WITHIN = 60_000;
 
 test("offers: an unclaimed offer expires within a minute of its deadline, and the sender is told", { timeout: 180_000 }, async (t) => {
-  const { tsend, offer, unclaimedMs } = await timerProbe();
+  const { tsend, trecv, offer, unclaimedMs } = await timerProbe();
   if (unclaimedMs >= HOUR) return t.skip(SHORT_TIMERS);
   const deadline = ms(offer.expires_at);
   const notice = await waitForNotice(tsend, "coord", offer.id, /expired/i, deadline + WITHIN + 5000);
@@ -1170,6 +1234,33 @@ test("offers: an unclaimed offer expires within a minute of its deadline, and th
   const seen = (await tsend.as("coord", "GET", `/v1/offers/${offer.id}`)).data.offer;
   assert.equal(seen.state, "expired");
   assert.equal(seen.expires_at, null);
+  assert.match(notice.body, /Nobody claimed this offer/);
+
+  // Answering the mailbox's notice reaches the people in the offer, not the mailbox.
+  const answer = await tsend.as("coord", "POST", `/v1/messages/${notice.id}/reply`, { body: "Still needed; I will offer it again." });
+  assert.deepEqual(answer.data.message.to, [trecv.name]);
+});
+
+test("offers: a claimer's message after the deadline does not revive the claim, however late the timer runs", { timeout: 180_000 }, async (t) => {
+  const { unclaimedMs } = await timerProbe();
+  if (unclaimedMs >= HOUR) return t.skip(SHORT_TIMERS);
+  const { lasend, larecv } = await offerTeam("lasend", "larecv");
+  // Each message aims at the moment its claim goes stale, around when the timer runs.
+  const results = await Promise.all(
+    Array.from({ length: 120 }, async (_, i) => {
+      const id = (await lasend.as("coord", "POST", "/v1/offers", { to: larecv.name, ...BRIEF })).data.offer.id;
+      const claim = (await larecv.as("w", "POST", `/v1/offers/${id}/claim`)).data.offer;
+      const deadline = ms(claim.claim_stale_at);
+      await sleep(deadline - Date.now() - 20 + (i % 24));
+      const said = (await larecv.as("w", "POST", `/v1/messages/${id}/reply`, { body: "Still on it." })).data.message;
+      const after = (await lasend.as("coord", "GET", `/v1/offers/${id}`)).data.offer;
+      return { lateMs: ms(said.sent_at) - deadline, state: after.state };
+    }),
+  );
+  const late = results.filter((r) => r.lateMs >= 0);
+  t.diagnostic(`${late.length} of ${results.length} messages came after the deadline: ${late.map((r) => r.lateMs).join(", ")} ms`);
+  assert.ok(late.length > 0, "some messages came after their deadline");
+  assert.deepEqual(late.filter((r) => r.state === "claimed"), [], "none of them kept the claim");
 });
 
 test("offers: a claim with no update returns to offered within a minute; the first claimer is told; their late result is kept but changes nothing", { timeout: 240_000 }, async (t) => {
@@ -1196,6 +1287,10 @@ test("offers: a claim with no update returns to offered within a minute; the fir
   assert.equal(back.claimed_by, null);
   assert.deepEqual(back.earlier_claimers, [sfirst.name]);
   assert.ok(back.expires_at, "it can expire again if nobody claims it");
+  const answer = await ssend.as("coord", "POST", `/v1/messages/${notice.id}/reply`, { body: "Are you still on this?" });
+  assert.deepEqual(answer.data.message.to, [`${sfirst.name}.w`], "answering the notice reaches whose claim it was");
+  const dropped = (await ssend.as("coord", "POST", "/v1/offers", { to: sfirst.name, ...BRIEF })).data.offer.id;
+  assert.equal((await sfirst.as("w", "POST", `/v1/offers/${dropped}/claim`)).status, 200);
 
   // Someone else claims it; the first claimer's late result is kept on the thread but changes nothing.
   assert.equal((await ssecond.as("w", "POST", `/v1/offers/${id}/claim`)).status, 200);
@@ -1206,10 +1301,19 @@ test("offers: a claim with no update returns to offered within a minute; the fir
   assert.equal(after.data.offer.state, "claimed");
   assert.equal(after.data.offer.claimed_by, `${ssecond.name}.w`);
   assert.ok(after.data.messages.some((m) => m.body === "Finished anyway: PR #44." && m.thread === id), "kept on the thread");
+
+  // An offer that expires after a claim on it went stale is not reported as never claimed.
+  const expiry = await waitForNotice(ssend, "coord", dropped, /expired/i, Date.now() + 2 * WITHIN);
+  assert.ok(expiry, "the second offer expired");
+  assert.doesNotMatch(expiry.body, /nobody claimed/i);
+  assert.match(expiry.body, new RegExp(`claim by ${sfirst.name} went stale`));
+  const text = (await ssend.as("coord", "GET", `/v1/offers/${dropped}?format=text`)).text;
+  assert.doesNotMatch(text.split("\n")[0], /unclaimed/);
 });
 
 test("retention: mail and task threads are kept 180 days, and the daily clean-up keeps recent ones", async (t) => {
   const help = await api(null, "GET", "/", null, { token: null });
+  if (!/kept for 180 days/.test(help.text) && localRun) return t.skip("the mailbox runs with a short test retention");
   assert.match(help.text, /kept for 180 days/);
   if (!localRun) return t.skip("triggering the daily clean-up needs a local wrangler dev");
   const { rsend, rrecv } = await offerTeam("rsend", "rrecv");
@@ -1219,6 +1323,34 @@ test("retention: mail and task threads are kept 180 days, and the daily clean-up
   const after = await rrecv.as("x", "GET", `/v1/offers/${offer.id}`);
   assert.equal(after.status, 200, "a new offer and its thread survive the clean-up");
   assert.equal(after.data.messages[0].id, offer.id);
+});
+
+test("retention: the daily clean-up deletes what is older than RETENTION_DAYS and nothing newer", { timeout: 120_000 }, async (t) => {
+  // dev:short-timers sets RETENTION_DAYS to seconds' worth, so the same setting and code as the 180 days run here.
+  const days = Number(/kept for ([\d.]+) days/.exec((await api(null, "GET", "/", null, { token: null })).text)[1]);
+  if (days > 1 || !localRun) return t.skip(SHORT_TIMERS);
+  const keptMs = days * 24 * HOUR;
+  const { rasend, rarecv } = await offerTeam("rasend", "rarecv");
+  const make = async (body) => {
+    const note = (await rasend.as("coord", "POST", "/v1/messages", { to: `${rarecv.name}.x`, body })).data.message;
+    const offer = (await rasend.as("coord", "POST", "/v1/offers", { to: rarecv.name, ...BRIEF })).data.offer;
+    return { note: note.id, offer: offer.id, madeAt: ms(note.sent_at), doneAt: ms(offer.offered_at) };
+  };
+  const old = await make("old");
+  await sleep(old.madeAt + keptMs * 0.7 - Date.now());
+  const recent = await make("recent");
+  const exists = async ({ note, offer }) => [
+    (await rarecv.as("x", "GET", `/v1/threads/${note}`)).status,
+    (await rarecv.as("x", "GET", `/v1/offers/${offer}`)).status,
+  ];
+  const cleanUp = async () => assert.equal((await fetch(`${URL_BASE}/cdn-cgi/local/scheduled`)).status, 200);
+  await cleanUp();
+  assert.ok(Date.now() < old.madeAt + keptMs, "the first clean-up ran while both were young enough");
+  assert.deepEqual(await exists(old), [200, 200], "not yet old enough");
+  await sleep(old.doneAt + keptMs + 200 - Date.now());
+  await cleanUp();
+  assert.deepEqual(await exists(old), [404, 404], "older than the retention period");
+  assert.deepEqual(await exists(recent), [200, 200], "younger");
 });
 
 test("offers: the script offers, lists, finishes and declines", async () => {

@@ -1,4 +1,4 @@
-import { HttpError, memberName, PEER_NOTE } from "./core";
+import { HttpError, memberName, PEER_NOTE, when } from "./core";
 import type { Message } from "./mailbox";
 
 // Task offers: one agent offers a piece of work to a member or the whole team;
@@ -13,9 +13,8 @@ export const SIZES = ["small", "medium", "large"] as const;
 /** `to` value that offers to every registered member except the sender. */
 export const WHOLE_TEAM = "team";
 /** The sender of the mailbox's own notices on an offer's thread (expiry, a stale claim). Not a member name. */
-export const HUB_NAME = "agent-mail";
+export const MAILBOX_SENDER = "agent-mail";
 export const MAX_BRIEF_CHARS = 4_000;
-export const MAX_RESULT_CHARS = 100_000;
 
 /** An offer as agents see it. Times are ISO 8601 UTC. */
 export interface Offer {
@@ -100,14 +99,8 @@ export function offerInput(params: Record<string, unknown>): OfferInput {
   const size = pick(params.size, SIZES, "size");
   const provider = pick(params.provider, PROVIDERS, "provider");
   const model = text(params.model) === "" ? null : pick(params.model, MODELS, "model");
+  if (model === "fable" && provider !== "Claude") throw new HttpError(400, `Model fable is a Claude model; it cannot go with provider ${provider}.`);
   return { to, brief, link, repo, size, provider, model };
-}
-
-export function resultText(raw: unknown, what: string): string {
-  const body = typeof raw === "string" ? raw.replace(/\r\n/g, "\n").trim() : "";
-  if (body === "") throw new HttpError(400, `Give the ${what} in \`body\`.`);
-  if (body.length > MAX_RESULT_CHARS) throw new HttpError(413, `The ${what} is over ${MAX_RESULT_CHARS} characters. Send a summary and link the rest.`);
-  return body;
 }
 
 export function offerStateFilter(raw: unknown): "open" | "all" {
@@ -119,11 +112,12 @@ export function offerStateFilter(raw: unknown): "open" | "all" {
 
 // ---------- plain-text views ----------
 
-const when = (isoTime: string): string => isoTime.slice(0, 16).replace("T", " ") + " UTC";
+/** An offer's `to` in words. */
+export const offeredTo = (to: string): string => (to === WHOLE_TEAM ? "the whole team" : to);
 
 /** The body of the message that opens an offer's thread. */
 export function offerMessageBody(o: Omit<OfferInput, "to"> & { to: string }): string {
-  const lines = [`Task offer for ${o.to === WHOLE_TEAM ? "the whole team" : o.to}.`, "", o.brief, ""];
+  const lines = [`Task offer for ${offeredTo(o.to)}.`, "", o.brief, ""];
   lines.push(`Repo: ${o.repo} · Size: ${o.size} · Provider: ${o.provider}${o.model ? ` (model ${o.model})` : ""}`);
   lines.push(o.link ? `Issue-linked: work from ${o.link}; this brief is only a note.` : "Brief-only: no GitHub issue or pull request is linked.");
   return lines.join("\n");
@@ -145,14 +139,14 @@ function stateLine(o: Offer): string {
     case "declined":
       return o.claimed_by ? `declined by ${o.claimed_by}` : "declined";
     case "expired":
-      return "expired unclaimed";
+      return o.earlier_claimers.length > 0 ? "expired after a claim went stale" : "expired unclaimed";
   }
 }
 
 export function renderOfferLine(o: Offer): string {
   const bits = [
     `[${o.id}] ${o.state.toUpperCase()}`,
-    `from ${o.from} to ${o.to === WHOLE_TEAM ? "the team" : o.to}`,
+    `from ${o.from} to ${offeredTo(o.to)}`,
     `${o.repo} · ${o.size} · ${o.provider}${o.model ? `/${o.model}` : ""}`,
     o.kind,
   ];
@@ -170,7 +164,7 @@ export function renderOffers(me: string, offers: Offer[], filter: "open" | "all"
 export function renderOffer(o: Offer, messages: Message[], renderMessage: (m: Message) => string): string {
   const head = [
     `Offer ${o.id}: ${stateLine(o)}.`,
-    `From ${o.from} to ${o.to === WHOLE_TEAM ? "the whole team" : o.to}, offered ${when(o.offered_at)}.`,
+    `From ${o.from} to ${offeredTo(o.to)}, offered ${when(o.offered_at)}.`,
     `Repo ${o.repo} · size ${o.size} · provider ${o.provider}${o.model ? ` · model ${o.model}` : ""} · ${o.kind}${o.link ? ` · ${o.link}` : ""}`,
   ];
   if (o.earlier_claimers.length > 0) head.push(`Earlier claims went stale: ${o.earlier_claimers.join(", ")}.`);
