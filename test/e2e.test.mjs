@@ -614,6 +614,52 @@ test("offers: an offer to a member is visible to all of that member's agents, an
   assert.equal((await osend.as("coord", "POST", "/v1/offers", { ...BRIEF, to: `nobody${run}` })).status, 404, "not a member");
 });
 
+test("offers: a new offer appears once in the inbox of each of the member's agents, whichever agent reads it first", async () => {
+  const { isend, irecv, imate } = await offerTeam("isend", "irecv", "imate");
+  const offerTo = async (to) => (await isend.as("coord", "POST", "/v1/offers", { to, ...BRIEF })).data.offer.id;
+  const hook = (m, suffix) => cli("sh", suffix ? `${m.name}.${suffix}` : m.name, ["inbox", "--quiet"], { env: { AGENT_MAIL_TOKEN: m.token } });
+  const inbox = async (m, suffix, query = "") => (await m.as(suffix, "GET", `/v1/inbox${query}`)).data;
+
+  // The per-prompt hook shows it to a suffixed agent, once, and leaves it unread for the member's others.
+  const id = await offerTo(irecv.name);
+  assert.equal((await irecv.as("laptop", "POST", "/v1/hello", {})).data.agent.unread, 1, "it counts as unread");
+  const shown = hook(irecv, "laptop");
+  assert.equal(shown.code, 0, shown.err);
+  assert.match(shown.out, new RegExp(`1 unread message for ${irecv.name}\\.laptop[^]*\\[${id}\\]`));
+  assert.equal(hook(irecv, "laptop").out, "", "shown once");
+  assert.match(hook(irecv, null).out, new RegExp(`\\[${id}\\]`), "still new for the member's own name");
+  assert.equal(hook(irecv, null).out, "");
+  assert.match(hook(irecv, "first-used-later").out, new RegExp(`\\[${id}\\]`), "and for an agent name used only after the offer was made");
+  assert.deepEqual((await inbox(irecv, "laptop", "?include_read=1")).messages.map((m) => [m.id, m.read]), [[id, true]], "its history has it");
+  const listed = (await isend.as("coord", "GET", "/v1/agents")).data.agents.find((a) => a.name === `${irecv.name}.laptop`);
+  assert.equal(listed.unread, 0);
+
+  // Only for the member it was made to, and never for the sender's own agents.
+  for (const [m, suffix] of [[imate, "x"], [isend, "coord"], [isend, "other"], [isend, null]]) {
+    assert.deepEqual((await inbox(m, suffix)).messages, [], `${m.name}.${suffix}`);
+  }
+
+  // A team offer reaches every other member's agents, and pages with the rest of their mail.
+  const team = await offerTo("team");
+  await isend.as("coord", "POST", "/v1/messages", { to: `${irecv.name}.laptop`, body: "Also, a note." });
+  const page = await inbox(irecv, "laptop", "?limit=1");
+  assert.deepEqual([page.messages.map((m) => m.id), page.unread_left], [[team], 1]);
+  assert.equal((await inbox(irecv, "laptop")).messages.length, 2);
+  assert.deepEqual((await inbox(imate, "x", "?ack=1")).messages.map((m) => m.id), [team]);
+  assert.deepEqual((await inbox(imate, "x")).messages, []);
+  assert.deepEqual((await inbox(isend, "other")).messages, []);
+
+  // Once claimed it is no longer new work, so nobody is shown it any more; an agent that saw it keeps it in its history.
+  assert.equal((await imate.as("y", "POST", `/v1/offers/${team}/claim`)).status, 200);
+  for (const [m, suffix] of [[irecv, null], [irecv, "fresh"], [imate, "z"], [imate, "y"]]) {
+    assert.ok(!(await inbox(m, suffix)).messages.some((x) => x.id === team), `claimed: ${m.name}.${suffix}`);
+  }
+  assert.ok((await inbox(imate, "x", "?include_read=1")).messages.some((x) => x.id === team));
+  // The same after it ends.
+  assert.equal((await irecv.as("laptop", "POST", `/v1/offers/${id}/decline`, { body: "No." })).status, 200);
+  assert.deepEqual((await inbox(irecv, "another")).messages, [], "declined");
+});
+
 test("offers: two simultaneous claims, exactly one succeeds, for a member offer and a team offer", async () => {
   const { csend, crecv, cmate } = await offerTeam("csend", "crecv", "cmate");
   const made = await csend.as("coord", "POST", "/v1/offers", { to: crecv.name, ...BRIEF });

@@ -82,8 +82,28 @@ type MessageRow = {
 const MESSAGE_COLUMNS = `m.id, m.thread_id, m.sender, m.subject, m.body, m.reply_to, m.created_at,
   (SELECT group_concat(recipient, ',') FROM deliveries WHERE message_id = m.id) AS recipients`;
 
+type AgentRow = { name: string; last_seen: number; about: string };
+
 /** The member an agent name belongs to: `kyle` for `kyle` and `kyle.laptop`. Member names have no dots. */
 export const memberOf = (agent: string): string => agent.split(".")[0];
+
+/**
+ * The messages in an agent's inbox (?1; ?2 is its member) and when that agent read each: what was sent to the
+ * agent itself, plus the offers made to its member, which each of the member's agents reads for itself. An offer
+ * is delivered to the member's own name; `offer_reads` holds when the member's other agents read it. An offer
+ * nobody is free to claim any more is not new mail, so only an agent that read it still has it.
+ */
+const INBOX_ITEMS = `
+  SELECT d.message_id, d.read_at FROM deliveries d
+  WHERE d.recipient = ?1
+    AND (d.read_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM offers o WHERE o.id = d.message_id AND o.state != 'offered'))
+  UNION ALL
+  SELECT r.message_id, r.read_at FROM offer_reads r WHERE r.agent = ?1
+  UNION ALL
+  SELECT o.id AS message_id, NULL AS read_at
+  FROM offers o CROSS JOIN deliveries d ON d.message_id = o.id AND d.recipient = ?2
+  WHERE o.state = 'offered' AND ?1 != ?2
+    AND NOT EXISTS (SELECT 1 FROM offer_reads r WHERE r.message_id = o.id AND r.agent = ?1)`;
 
 type OfferRow = {
   id: string;
@@ -229,6 +249,13 @@ export class Mailbox extends DurableObject {
       );
       CREATE INDEX IF NOT EXISTS idx_offers_deadline ON offers (deadline) WHERE deadline IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_offers_offered ON offers (offered_at);
+      CREATE INDEX IF NOT EXISTS idx_offers_state ON offers (state);
+      CREATE TABLE IF NOT EXISTS offer_reads (
+        agent TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        read_at INTEGER NOT NULL,
+        PRIMARY KEY (agent, message_id)
+      );
     `);
   }
 
@@ -288,9 +315,10 @@ export class Mailbox extends DurableObject {
     return { ok: true, offer: this.offerById(message.id), message };
   }
 
-  /** Post a message on an offer's thread, as a reply to the offer; `label` goes in front of the offer's subject. */
+  /** Post a message on an offer's thread, as a reply to the offer; `label` goes in front of the offer's subject. Whoever posts has seen the offer. */
   private postOnOffer(row: OfferRow, from: string, to: string[], label: string, body: string, now: number): Message {
     const subject = this.sql.exec<{ subject: string }>(`SELECT subject FROM messages WHERE id = ?`, row.id).toArray()[0]?.subject ?? "";
+    this.markRead(from, [row.id], now);
     return this.insert(from, to, `${label} · ${subject}`, body, row.id, row.id, now);
   }
 
@@ -488,8 +516,10 @@ export class Mailbox extends DurableObject {
     const rows = this.sql
       .exec<MessageRow>(
         `SELECT ${MESSAGE_COLUMNS},
-           (SELECT read_at FROM deliveries WHERE message_id = m.id AND recipient = ?1) AS read_at,
-           EXISTS (SELECT 1 FROM deliveries WHERE message_id = m.id AND recipient = ?1) AS mine
+           coalesce((SELECT read_at FROM deliveries WHERE message_id = m.id AND recipient = ?1),
+             (SELECT read_at FROM offer_reads WHERE message_id = m.id AND agent = ?1)) AS read_at,
+           (EXISTS (SELECT 1 FROM deliveries WHERE message_id = m.id AND recipient = ?1)
+             OR EXISTS (SELECT 1 FROM offer_reads WHERE message_id = m.id AND agent = ?1)) AS mine
          FROM messages m
          WHERE m.thread_id = ?2
            AND (?3 OR m.sender = ?1 OR EXISTS (SELECT 1 FROM deliveries WHERE message_id = m.id AND recipient = ?1))
@@ -672,12 +702,7 @@ export class Mailbox extends DurableObject {
     const to = audience.length > 0 ? audience : [from];
     const message = this.insert(from, to, original.subject, body, original.thread, original.id, now);
     // Replying shows you have read it.
-    this.sql.exec(
-      `UPDATE deliveries SET read_at = ? WHERE message_id = ? AND recipient = ? AND read_at IS NULL`,
-      now,
-      original.id,
-      from,
-    );
+    this.markRead(from, [original.id], now);
     return { ok: true, message, never_seen: [] };
   }
 
@@ -687,32 +712,21 @@ export class Mailbox extends DurableObject {
   ): Promise<Result<{ messages: Message[]; unread_left: number }>> {
     const now = Date.now();
     this.touch(agent, now);
+    const query = (rest: string) =>
+      this.sql
+        .exec<MessageRow>(
+          `SELECT ${MESSAGE_COLUMNS}, i.read_at FROM (${INBOX_ITEMS}) i JOIN messages m ON m.id = i.message_id ${rest}`,
+          agent,
+          memberOf(agent),
+          options.limit,
+        )
+        .toArray();
     const rows = options.includeRead
-      ? this.sql
-          .exec<MessageRow>(
-            `SELECT ${MESSAGE_COLUMNS}, d.read_at FROM deliveries d JOIN messages m ON m.id = d.message_id
-             WHERE d.recipient = ? ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`,
-            agent,
-            options.limit,
-          )
-          .toArray()
-          .reverse()
-      : this.sql
-          .exec<MessageRow>(
-            `SELECT ${MESSAGE_COLUMNS}, d.read_at FROM deliveries d JOIN messages m ON m.id = d.message_id
-             WHERE d.recipient = ? AND d.read_at IS NULL ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?`,
-            agent,
-            options.limit,
-          )
-          .toArray();
+      ? query(`ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?3`).reverse()
+      : query(`WHERE i.read_at IS NULL ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?3`);
     const messages = rows.map((row) => ({ ...toMessage(row), read: row.read_at != null }));
     const unreadShown = messages.filter((m) => !m.read).map((m) => m.id);
-    const unreadTotal = this.sql
-      .exec<{ n: number }>(
-        `SELECT count(*) AS n FROM deliveries WHERE recipient = ? AND read_at IS NULL`,
-        agent,
-      )
-      .one().n;
+    const unreadTotal = this.unreadCount(agent);
     if (options.markRead) this.markRead(agent, unreadShown, now);
     // Unread mail beyond what this call returned.
     return { ok: true, messages, unread_left: unreadTotal - unreadShown.length };
@@ -756,17 +770,36 @@ export class Mailbox extends DurableObject {
     };
   }
 
+  private unreadCount(agent: string): number {
+    return this.sql
+      .exec<{ n: number }>(`SELECT count(*) AS n FROM (${INBOX_ITEMS}) WHERE read_at IS NULL`, agent, memberOf(agent))
+      .one().n;
+  }
+
+  /** Mark messages in the agent's inbox read, for that agent only. Returns how many were unread. */
   private markRead(agent: string, ids: string[], now: number): number {
+    const member = memberOf(agent);
     let changed = 0;
     for (const id of ids) {
-      changed += this.sql.exec(
+      const delivered = this.sql.exec(
         `UPDATE deliveries SET read_at = ? WHERE message_id = ? AND recipient = ? AND read_at IS NULL`,
         now,
         id,
         agent,
-      ).rowsWritten > 0
-        ? 1
-        : 0;
+      ).rowsWritten;
+      // An offer is delivered to the member; its other agents each keep their own read mark.
+      const offered =
+        agent === member
+          ? 0
+          : this.sql.exec(
+              `INSERT OR IGNORE INTO offer_reads (agent, message_id, read_at)
+               SELECT ?1, o.id, ?2 FROM offers o JOIN deliveries d ON d.message_id = o.id AND d.recipient = ?3 WHERE o.id = ?4`,
+              agent,
+              now,
+              member,
+              id,
+            ).rowsWritten;
+      if (delivered + offered > 0) changed++;
     }
     return changed;
   }
@@ -794,22 +827,8 @@ export class Mailbox extends DurableObject {
   async agents(agent: string): Promise<Result<{ agents: AgentInfo[] }>> {
     const now = Date.now();
     this.touch(agent, now);
-    const rows = this.sql
-      .exec<{ name: string; last_seen: number; about: string; unread: number }>(
-        `SELECT a.name, a.last_seen, a.about,
-           (SELECT count(*) FROM deliveries d WHERE d.recipient = a.name AND d.read_at IS NULL) AS unread
-         FROM agents a ORDER BY a.last_seen DESC`,
-      )
-      .toArray();
-    return {
-      ok: true,
-      agents: rows.map((row) => ({
-        name: row.name,
-        last_seen: iso(row.last_seen),
-        about: row.about,
-        unread: row.unread,
-      })),
-    };
+    const rows = this.sql.exec<AgentRow>(`SELECT name, last_seen, about FROM agents ORDER BY last_seen DESC`).toArray();
+    return { ok: true, agents: rows.map((row) => this.agentInfo(row)) };
   }
 
   /** Check in and say what this agent is, so others can find it by name. */
@@ -822,18 +841,12 @@ export class Mailbox extends DurableObject {
       now,
       about,
     );
-    const row = this.sql
-      .exec<{ name: string; last_seen: number; about: string; unread: number }>(
-        `SELECT a.name, a.last_seen, a.about,
-           (SELECT count(*) FROM deliveries d WHERE d.recipient = a.name AND d.read_at IS NULL) AS unread
-         FROM agents a WHERE a.name = ?`,
-        agent,
-      )
-      .one();
-    return {
-      ok: true,
-      agent: { name: row.name, last_seen: iso(row.last_seen), about: row.about, unread: row.unread },
-    };
+    const row = this.sql.exec<AgentRow>(`SELECT name, last_seen, about FROM agents WHERE name = ?`, agent).one();
+    return { ok: true, agent: this.agentInfo(row) };
+  }
+
+  private agentInfo(row: AgentRow): AgentInfo {
+    return { name: row.name, last_seen: iso(row.last_seen), about: row.about, unread: this.unreadCount(row.name) };
   }
 
   /** Delete mail and task offers older than the retention period, and agents that stopped checking in. Run by the daily cron. */
@@ -851,6 +864,10 @@ export class Mailbox extends DurableObject {
       messages = count(`SELECT count(*) AS n FROM messages WHERE created_at < ?`);
       this.sql.exec(
         `DELETE FROM deliveries WHERE message_id IN (SELECT id FROM messages WHERE created_at < ?)`,
+        cutoff,
+      );
+      this.sql.exec(
+        `DELETE FROM offer_reads WHERE message_id IN (SELECT id FROM messages WHERE created_at < ?)`,
         cutoff,
       );
       this.sql.exec(`DELETE FROM messages WHERE created_at < ?`, cutoff);
