@@ -338,7 +338,8 @@ choose_notifier() {
 
 # A Windows toast, with the title on the first line of stdin and the text after it. Windows shows it under
 # the name of an installed app, so it uses PowerShell's own.
-WINDOWS_TOAST=$(cat <<'EOF'
+windows_toast() {
+  cat <<'EOF'
 $ErrorActionPreference = 'Stop'
 $in = New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding $false))
 $title = $in.ReadLine()
@@ -353,13 +354,13 @@ $null = $lines.Item(1).AppendChild($xml.CreateTextNode($text))
 $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show((New-Object Windows.UI.Notifications.ToastNotification $xml))
 EOF
-)
+}
 
 # show_notification TITLE TEXT
 show_notification() {
   case ${AGENT_MAIL_NOTIFIER:+custom}$notifier in
     powershell.exe)
-      printf '%s\n%s\n' "$1" "$2" | powershell.exe -NoProfile -NonInteractive -InputFormat None -Command "$WINDOWS_TOAST"
+      printf '%s\n%s\n' "$1" "$2" | powershell.exe -NoProfile -NonInteractive -InputFormat None -Command "$(windows_toast)"
       ;;
     osascript)
       osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' "$1" "$2"
