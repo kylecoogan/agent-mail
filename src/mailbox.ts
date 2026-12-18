@@ -30,6 +30,17 @@ export interface AgentInfo {
   unread: number;
 }
 
+/** An offer or a reply that arrived for a member, without its body. `to` holds only that member's agents. */
+export interface Alert {
+  id: string;
+  kind: "offer" | "reply";
+  thread: string;
+  from: string;
+  to: string[];
+  subject: string;
+  sent_at: string;
+}
+
 /** A team member as the admin sees it. Never includes a token or its hash. */
 export interface MemberInfo {
   name: string;
@@ -699,6 +710,44 @@ export class Mailbox extends DurableObject {
     if (options.markRead) this.markRead(agent, unreadShown, now);
     // Unread mail beyond what this call returned.
     return { ok: true, messages, unread_left: unreadTotal - unreadShown.length };
+  }
+
+  /**
+   * The offers and replies delivered to any of the member's agents after the cursor, oldest first, and the
+   * cursor for the next call. With no cursor, nothing: the watch starts from now.
+   * Reads only: it neither marks mail read nor counts as the agent checking in.
+   */
+  async alerts(agent: string, after: number | null, limit: number): Promise<Result<{ alerts: Alert[]; cursor: number }>> {
+    const newest = this.sql.exec<{ n: number | null }>(`SELECT max(rowid) AS n FROM messages`).one().n ?? 0;
+    if (after === null) return { ok: true, alerts: [], cursor: newest };
+    const member = memberOf(agent);
+    const rows = this.sql
+      .exec<{ seq: number; id: string; is_offer: number; thread_id: string; sender: string; subject: string; created_at: number; recipients: string }>(
+        `SELECT m.rowid AS seq, m.id, EXISTS (SELECT 1 FROM offers WHERE id = m.id) AS is_offer,
+           m.thread_id, m.sender, m.subject, m.created_at, group_concat(d.recipient, ',') AS recipients
+         FROM messages m JOIN deliveries d ON d.message_id = m.id
+         WHERE m.rowid > ?1 AND (is_offer OR m.reply_to IS NOT NULL) AND d.recipient != m.sender
+           AND (d.recipient = ?2 OR substr(d.recipient, 1, length(?2) + 1) = ?2 || '.')
+         GROUP BY m.rowid ORDER BY m.rowid LIMIT ?3`,
+        // Row numbers restart once retention has emptied the mailbox; a cursor past the end then starts over.
+        after > newest ? 0 : after,
+        member,
+        limit,
+      )
+      .toArray();
+    return {
+      ok: true,
+      alerts: rows.map((row) => ({
+        id: row.id,
+        kind: row.is_offer ? "offer" : "reply",
+        thread: row.thread_id,
+        from: row.sender,
+        to: row.recipients.split(",").sort(),
+        subject: row.subject,
+        sent_at: iso(row.created_at),
+      })),
+      cursor: rows.length === limit ? rows[rows.length - 1].seq : newest,
+    };
   }
 
   private markRead(agent: string, ids: string[], now: number): number {

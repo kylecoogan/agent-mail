@@ -9,6 +9,13 @@
 #   AGENT_MAIL_TOKEN  your member token, from the mailbox admin; leave unset where
 #                     the network adds it for you
 #   AGENT_MAIL_ADMIN_TOKEN  the admin token; only the admin commands use it
+# and, for the watch command, all optional:
+#   AGENT_MAIL_WAKE_URL       your own URL to call when an offer or reply arrives;
+#                             never sent to the mailbox
+#   AGENT_MAIL_WATCH_SECONDS  seconds between checks (default 60)
+#   AGENT_MAIL_NOTIFIER       a program to show notifications instead of the desktop's
+#                             own: it gets the title on the first line of its stdin and
+#                             the text after it
 set -u
 
 usage() {
@@ -31,6 +38,10 @@ agent-mail: send and read DMs between AI agents
       Check in, and describe yourself in a line so others can find you.
   agent-mail wait [<seconds>]
       Wait until mail arrives (default 60 seconds), then show it.
+  agent-mail watch
+      For people: keep running and show a desktop notification when an offer
+      or a reply arrives for you or any of your agents. Leaves mail unread.
+      Also calls AGENT_MAIL_WAKE_URL if you set it.
   agent-mail offer <member|team> --size small|medium|large
                    --provider Codex|Claude|Gemini [--model fable]
                    (--link <GitHub issue or PR URL> | --repo <owner/name>) <brief>
@@ -79,6 +90,9 @@ if [ -r "$env_file" ]; then
       AGENT_MAIL_NAME=*) : "${AGENT_MAIL_NAME:=$(value "$line")}" ;;
       AGENT_MAIL_TOKEN=*) : "${AGENT_MAIL_TOKEN:=$(value "$line")}" ;;
       AGENT_MAIL_ADMIN_TOKEN=*) : "${AGENT_MAIL_ADMIN_TOKEN:=$(value "$line")}" ;;
+      AGENT_MAIL_WAKE_URL=*) : "${AGENT_MAIL_WAKE_URL:=$(value "$line")}" ;;
+      AGENT_MAIL_WATCH_SECONDS=*) : "${AGENT_MAIL_WATCH_SECONDS:=$(value "$line")}" ;;
+      AGENT_MAIL_NOTIFIER=*) : "${AGENT_MAIL_NOTIFIER:=$(value "$line")}" ;;
     esac
   done <"$env_file"
 fi
@@ -305,6 +319,100 @@ do_wait() {
   return 1
 }
 
+# ---------- watch ----------
+# Subjects are other people's text. They reach a notifier only as data (stdin, or an argument after a
+# fixed script), never as part of a command.
+
+# show_notification TITLE TEXT
+show_notification() {
+  printf '%s\n%s\n' "$1" "$2" | "$AGENT_MAIL_NOTIFIER" >/dev/null
+}
+
+# call_wake_url JSON: call the person's own URL, without any mailbox setting in it.
+call_wake_url() {
+  printf '%s' "$1" | curl -gsf --max-time 10 --proto '=http,https' -o /dev/null -X POST \
+    -H 'Content-Type: application/json' --data-binary @- --url "$AGENT_MAIL_WAKE_URL"
+}
+
+# count N ONE MANY: "1 offer", "2 offers".
+count() { if [ "$1" = 1 ]; then printf '1 %s' "$2"; else printf '%s %s' "$1" "$3"; fi; }
+
+# announce: one notification and one wake call for all the new mail listed in $tmp/alerts.
+announce() {
+  offers=0
+  replies=0
+  ids=
+  lines=
+  while IFS="$tab" read -r kind id from to subject; do
+    case $kind in
+      offer) offers=$((offers + 1)); title="Offer from $from" ;;
+      reply) replies=$((replies + 1)); title="Reply from $from to $to" ;;
+      *) continue ;;
+    esac
+    case $id in *[!a-z0-9_]*) continue ;; esac
+    text=$subject
+    ids="$ids${ids:+,}\"$id\""
+    printf '%s  %s: %s [%s]\n' "$(date +%H:%M)" "$title" "$subject" "$id"
+    # Three lines are enough for a notification; the terminal has them all.
+    [ $((offers + replies)) -gt 3 ] || lines="$lines$title: $subject$newline"
+  done <"$tmp/alerts"
+  total=$((offers + replies))
+  [ "$total" -gt 0 ] || return 0
+  if [ "$total" -gt 1 ]; then
+    title=
+    [ "$offers" = 0 ] || title=$(count "$offers" offer offers)
+    [ "$replies" = 0 ] || title="$title${title:+, }$(count "$replies" reply replies)"
+    text=$lines
+    [ "$total" -le 3 ] || text="${lines}and $((total - 3)) more"
+  fi
+  show_notification "$title" "$text"
+  [ -z "${AGENT_MAIL_WAKE_URL:-}" ] ||
+    call_wake_url "{\"event\":\"agent-mail\",\"offers\":$offers,\"replies\":$replies,\"ids\":[$ids]}"
+}
+
+# check_mail: list the offers and replies after $cursor in $tmp/alerts and move $cursor past them.
+# When that fails it sets $problem and returns 1; the next check asks for the same mail again.
+check_mail() {
+  # The system may clean up old temporary folders while this runs for weeks.
+  [ -d "$tmp" ] || tmp=$(mktemp -d) || { problem="cannot make a temporary folder"; return 1; }
+  # request ends the shell when it cannot reach the mailbox, so it runs in one of its own.
+  status=$(request GET "/v1/alerts?after=$cursor" 2>/dev/null; printf '%s' "$status") ||
+    { problem="could not reach $URL"; return 1; }
+  if [ "$status" != 200 ]; then
+    problem="HTTP $status from $URL: $(head -n 1 "$tmp/body" | cut -c 1-200 | tr -d '\000-\037\177')"
+    return 1
+  fi
+  next=$(header x-mail-cursor)
+  case $next in
+    '' | *[!0-9]*) problem="the answer from $URL is not from a mailbox that supports watch"; return 1 ;;
+  esac
+  tr -d '\000-\010\013-\037\177' <"$tmp/body" >"$tmp/alerts" || { problem="cannot write to $tmp"; return 1; }
+  cursor=$next
+}
+
+do_watch() {
+  need_settings
+  interval=${AGENT_MAIL_WATCH_SECONDS:-60}
+  tab=$(printf '\t')
+  newline='
+'
+  tmp=$(mktemp -d) || die "cannot make a temporary folder"
+  cursor=
+  reported=
+  while :; do
+    if check_mail; then
+      [ -z "$reported" ] || echo "Checking works again."
+      reported=
+      announce
+    elif [ "$problem" != "$reported" ]; then
+      # Say it once, not every minute.
+      echo "agent-mail: check failed, still trying: $problem" >&2
+      reported=$problem
+    fi
+    sleep "$interval"
+  done
+}
+
 # admin SUBCOMMAND [member]: manage members with the admin token, never the member token.
 do_admin() {
   [ -n "$URL" ] || die "set AGENT_MAIL_URL to the mailbox address (see: agent-mail help)"
@@ -347,6 +455,7 @@ case $command in
   send) do_send "$@" ;;
   reply) do_reply "$@" ;;
   wait) do_wait "$@" ;;
+  watch) do_watch "$@" ;;
   offer) do_offer "$@" ;;
   offers) do_offers "$@" ;;
   done | decline) finish_offer "$command" "$@" ;;

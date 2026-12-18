@@ -3,6 +3,7 @@ import { handleAdmin } from "./admin";
 import { authenticate, identify } from "./auth";
 import {
   aboutText,
+  alertCursor,
   bodyText,
   HttpError,
   limitNumber,
@@ -10,6 +11,7 @@ import {
   messageId,
   recipients,
   renderAgents,
+  renderAlerts,
   renderInbox,
   renderMessage,
   renderSent,
@@ -193,6 +195,14 @@ async function handleApi(request: Request, env: Env, url: URL, asText: boolean):
       renderOffer(result.offer, result.messages, (m) => renderMessage(m, me)) + `\n\n${REPLY_HINT}`,
       { offer: result.offer, messages: result.messages },
     );
+  }
+
+  if (route === "GET /v1/alerts") {
+    const after = alertCursor(url.searchParams.get("after"));
+    const result = unwrap(await box.alerts(me, after, limitNumber(url.searchParams.get("limit"))));
+    return respond(asText, renderAlerts(result.alerts), { agent: me, alerts: result.alerts, cursor: result.cursor }, 200, {
+      "x-mail-cursor": String(result.cursor),
+    });
   }
 
   if (route === "GET /v1/agents") {
