@@ -1343,6 +1343,8 @@ test("watch: more than 20 new items are announced 20 at a time, each once", { ti
   const { lsend, lrecv } = await offerTeam("lsend", "lrecv");
   const w = await watcher(t, lrecv);
   w.mailboxDown = true;
+  // A check already under way may still get through, so let it end first.
+  await w.polls(1);
   const ids = [];
   for (let i = 1; i <= 25; i++) ids.push((await lsend.as("x", "POST", "/v1/offers", { to: lrecv.name, ...BRIEF, brief: `Task ${i}` })).data.offer.id);
   w.mailboxDown = false;
