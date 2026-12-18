@@ -8,7 +8,8 @@
 // is no shared token: the suite starts by adding members with the admin token.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { before, test } from "node:test";
@@ -164,6 +165,43 @@ test("the admin lists, rotates and removes members, and old tokens stop working 
   assert.equal((await admin("POST", `/v1/admin/members/${dana.name}/rotate`)).status, 404);
   assert.equal((await admin("DELETE", `/v1/admin/members/${dana.name}`)).status, 404);
   assert.equal((await admin("GET", "/v1/admin/members", null, { token: "wrong-token-wrong-token" })).status, 401);
+});
+
+// Storage is only visible on a local `wrangler dev`, so this one test looks at its files directly:
+// the mailbox's SQLite files and the local copy of the Worker's logs and traces.
+const LOCAL_STATE = fileURLToPath(new URL("../.wrangler/state/v3", import.meta.url));
+const localRun = !process.env.MAILBOX_URL && existsSync(LOCAL_STATE);
+
+function stateContains(needle) {
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (readFileSync(path).includes(needle)) found.push(path);
+    }
+  };
+  walk(LOCAL_STATE);
+  return found;
+}
+
+test("member tokens are stored only as hashes and never logged", { skip: !localRun && "needs a local wrangler dev" }, async () => {
+  const kim = await addMember("kim");
+  const rotated = (await admin("POST", `/v1/admin/members/${kim.name}/rotate`)).data.token;
+  // Use both tokens, including a refused one, so any request logging would have seen them.
+  await api(kim.name, "GET", "/v1/inbox", null, { token: kim.token });
+  await api(`${kim.name}.x`, "POST", "/v1/hello", { about: "storage check" }, { token: rotated });
+  const hash = createHash("sha256").update(rotated).digest("hex");
+  // SQLite may hold a fresh write in its WAL for a moment.
+  let hashFiles = [];
+  for (let i = 0; i < 20 && hashFiles.length === 0; i++) {
+    for (const token of [kim.token, rotated, ADMIN_TOKEN]) {
+      assert.deepEqual(stateContains(token), [], "no plain token in storage or local logs");
+    }
+    hashFiles = stateContains(hash);
+    if (hashFiles.length === 0) await new Promise((r) => setTimeout(r, 250));
+  }
+  assert.ok(hashFiles.some((f) => f.includes("Mailbox")), "the hash is in the mailbox's storage, so the scan looks in the right place");
 });
 
 test("public pages need no token", async () => {
@@ -365,6 +403,28 @@ for (const shell of ["sh", "dash", "bash"]) {
     assert.equal(cli(shell, a, ["reply", "m_doesnotexist1", "x"]).code, 1);
   });
 }
+
+test("the script's admin commands add, list, rotate and remove members", async () => {
+  const member = `cli${run}`;
+  const asAdmin = (args) => cli("sh", "", ["admin", ...args], { env: { AGENT_MAIL_TOKEN: "", AGENT_MAIL_ADMIN_TOKEN: ADMIN_TOKEN } });
+
+  const added = asAdmin(["add", member]);
+  assert.equal(added.code, 0, added.err);
+  const token = /Token: (am_\S+)/.exec(added.out)?.[1];
+  assert.ok(token, added.out);
+  assert.match(cli("sh", `${member}.laptop`, ["hello", "added by the script"], { env: { AGENT_MAIL_TOKEN: token } }).out, /You are/);
+
+  assert.match(asAdmin(["list"]).out, new RegExp(`- ${member} · added`));
+  const rotated = asAdmin(["rotate", member]);
+  assert.equal(rotated.code, 0, rotated.err);
+  assert.equal(cli("sh", member, ["inbox"], { env: { AGENT_MAIL_TOKEN: token } }).code, 1, "the old token is refused");
+  assert.equal(asAdmin(["remove", member]).code, 0);
+  assert.equal(asAdmin(["remove", member]).code, 1, "already removed");
+
+  const noAdmin = cli("sh", "", ["admin", "list"], { env: { AGENT_MAIL_ADMIN_TOKEN: "" } });
+  assert.equal(noAdmin.code, 2);
+  assert.match(noAdmin.err, /AGENT_MAIL_ADMIN_TOKEN/);
+});
 
 test("the script reads its settings file when the environment is empty", async () => {
   const a = name("fileconf");
