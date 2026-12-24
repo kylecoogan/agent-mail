@@ -1,0 +1,583 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#e9edf2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#141a22" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-title" content="Agent mail">
+<title>Agent mail</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232456a6'/%3E%3Cpath d='M9 5v22M23 5v22M9 16h9' stroke='%23fff' stroke-width='2.5' fill='none'/%3E%3Ccircle cx='23' cy='16' r='4.5' fill='%23ffb224'/%3E%3C/svg%3E">
+<style nonce="__NONCE__">
+:root {
+  --ground: #e9edf2; --sheet: #f8fafc; --ink: #17212e; --soft: #51606f; --line: #c3ccd6; --hair: #d8dfe6;
+  --wait: #8f4700; --wait-fill: #ffb224; --bad: #b3261e; --good: #1d6b45; --pick: #2456a6; --pick-bg: #d9e5f7;
+  --lane: 28px; --lanes: 3; --pad: 14px; --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #141a22; --sheet: #1c242e; --ink: #e6ebf1; --soft: #a0adbb; --line: #3e4a58; --hair: #2b3541;
+    --wait: #ffc04d; --wait-fill: #ffb224; --bad: #ff9a90; --good: #7fd0a4; --pick: #9cc0f7; --pick-bg: #243b5c;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 15px/1.4 var(--sans); min-height: 100dvh; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--pick); outline-offset: 2px; border-radius: 4px; }
+h1, h2, p { margin: 0; }
+time { font-variant-numeric: tabular-nums; }
+
+/* Sign-in and first load */
+.gate { max-width: 30rem; margin: 0 auto; padding: 22vh 24px 40px; }
+.gate h1 { font-size: 24px; line-height: 1.2; margin-bottom: 10px; }
+.gate p { color: var(--soft); margin-bottom: 12px; }
+.gate code { font: 14px var(--mono); color: var(--ink); background: var(--sheet); border: 1px solid var(--hair); border-radius: 5px; padding: 2px 6px; }
+
+/* Heading: the agents' names stand at the top of their lanes */
+.top { position: sticky; top: 0; z-index: 3; background: var(--ground); border-bottom: 1px solid var(--line);
+  display: grid; grid-template-columns: calc(var(--lane) * var(--lanes)) minmax(0, 1fr); column-gap: 12px;
+  padding: calc(env(safe-area-inset-top) + 10px) var(--pad) 0; }
+.names { display: flex; align-items: flex-end; }
+.name { width: var(--lane); height: 118px; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; border-radius: 6px 6px 0 0; }
+.name span { writing-mode: vertical-rl; transform: rotate(180deg); font-size: 12.5px; line-height: 1.5; max-height: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.name[aria-pressed=true] { background: var(--pick-bg); color: var(--pick); font-weight: 600; }
+.name i { width: 11px; height: 11px; margin: 7px 0 6px; border-radius: 50%; border: 1.5px solid var(--soft); }
+.name[data-here=yes] i { background: var(--good); border-color: var(--good); }
+.status { padding-bottom: 10px; display: flex; flex-direction: column; min-width: 0; }
+.live { display: flex; justify-content: space-between; align-items: center; gap: 8px; color: var(--soft); font-size: 13px; min-height: 28px; }
+.live button { text-decoration: underline; text-underline-offset: 2px; min-height: 28px; }
+.live .lost { color: var(--bad); font-weight: 600; }
+.status h1 { font-size: 21px; line-height: 1.18; font-weight: 650; letter-spacing: -.01em; margin: auto 0 9px; text-wrap: balance; }
+.show { display: flex; gap: 4px; margin-left: -8px; }
+.show button { min-height: 32px; padding: 0 8px; border-radius: 6px; color: var(--soft); font-size: 14px; white-space: nowrap; }
+.show button[aria-pressed=true] { background: var(--pick-bg); color: var(--pick); font-weight: 600; }
+
+main { max-width: 760px; margin: 0; }
+.top > *, .notes, .offers, .feed { min-width: 0; }
+
+/* One agent's facts, and what needs a look */
+.notes { padding: 0 var(--pad); }
+.note { display: block; width: 100%; padding: 9px 0; border-bottom: 1px solid var(--hair); font-size: 14px; }
+.note b { font-weight: 650; }
+.note p, .note span { color: var(--soft); overflow-wrap: anywhere; }
+.note.look b { color: var(--wait); }
+
+.offers { padding: 0 var(--pad); }
+.offers h2 { font-size: 14px; font-weight: 650; padding: 14px 0 2px; }
+.offer { display: block; width: 100%; padding: 9px 0 12px; border-bottom: 1px solid var(--hair); }
+.offer b { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.offer small { display: block; font-size: 13.5px; color: var(--soft); overflow-wrap: anywhere; }
+.left { height: 4px; border-radius: 2px; background: var(--hair); margin-top: 7px; overflow: hidden; }
+.left i { display: block; height: 100%; background: var(--pick); transform-origin: left; }
+.left.short i { background: var(--wait-fill); }
+
+/* The feed: lanes run through it */
+.feed { position: relative; padding: 0 var(--pad) 40px; list-style: none; margin: 0; }
+.day { display: grid; grid-template-columns: calc(var(--lane) * var(--lanes)) 1fr; column-gap: 12px; font-size: 13px; font-weight: 650; color: var(--soft); }
+.day span { grid-column: 2; padding: 16px 0 4px; }
+.lanes { position: absolute; top: 0; bottom: 0; left: var(--pad); width: calc(var(--lane) * var(--lanes)); pointer-events: none;
+  background: repeating-linear-gradient(90deg, transparent 0 calc(var(--lane) / 2 - .5px), var(--line) calc(var(--lane) / 2 - .5px) calc(var(--lane) / 2 + .5px), transparent calc(var(--lane) / 2 + .5px) var(--lane)); }
+.row { position: relative; display: grid; grid-template-columns: calc(var(--lane) * var(--lanes)) minmax(0, 1fr); column-gap: 12px; width: 100%; }
+.row svg { width: 100%; height: 44px; overflow: visible; display: block; }
+.row .words { padding: 9px 0 11px; border-bottom: 1px solid var(--hair); min-width: 0; }
+.row .who { font-size: 13.5px; color: var(--soft); overflow-wrap: anywhere; }
+.row .what { font-weight: 550; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.row .fate { display: flex; justify-content: space-between; gap: 10px; font-size: 13.5px; color: var(--soft); }
+.row .fate span { overflow-wrap: anywhere; min-width: 0; }
+.row .fate time { flex: none; }
+.fate .wait { color: var(--wait); font-weight: 600; }
+.row[aria-current=true] .words { background: var(--pick-bg); box-shadow: -8px 0 var(--pick-bg), 8px 0 var(--pick-bg); }
+@media (hover: hover) { .row:hover .what, .offer:hover b { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; } }
+.path { stroke: var(--ink); stroke-width: 1.75; fill: none; }
+.from { fill: var(--ink); }
+.to { stroke: var(--ink); stroke-width: 1.75; fill: var(--ground); }
+.to.wait { fill: var(--wait-fill); stroke: var(--wait-fill); }
+.to.hid { stroke-dasharray: 2.4 2.2; }
+.row.new .path { stroke-dasharray: 1; animation: send .45s cubic-bezier(.2, .7, .2, 1) both; }
+.row.new .to { animation: land .25s .32s ease-out both; }
+@keyframes send { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes land { from { opacity: 0; } }
+.none { padding: 26px 0; color: var(--soft); grid-column: 2; }
+.note:is(button) b::after { content: ". "; }
+.older { min-height: 44px; color: var(--pick); font-weight: 600; margin-left: calc(var(--lane) * var(--lanes) + 12px); }
+
+/* One conversation */
+dialog { border: 0; padding: 0; color: var(--ink); background: var(--sheet); width: 100%; max-width: none; height: 100dvh; max-height: none; margin: 0; overflow: auto; overscroll-behavior: contain; }
+dialog::backdrop { background: var(--ground); }
+.bar { position: sticky; top: 0; background: var(--sheet); border-bottom: 1px solid var(--hair); display: flex; justify-content: space-between; align-items: center; padding: calc(env(safe-area-inset-top) + 4px) 16px 4px; z-index: 1; }
+.bar button { min-height: 44px; color: var(--pick); font-weight: 600; }
+.talk { padding: 16px 16px 48px; }
+.talk h2 { font-size: 20px; line-height: 1.25; overflow-wrap: anywhere; }
+.talk .id { font: 12.5px var(--mono); color: var(--soft); margin-top: 4px; }
+.facts { margin: 14px 0 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 14px; font-size: 14px; }
+.facts dt { color: var(--soft); }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+.facts a { color: var(--pick); }
+.said { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line); }
+.said header { font-size: 14px; color: var(--soft); overflow-wrap: anywhere; }
+.said header b { color: var(--ink); font-weight: 650; }
+.said .text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 7px 0 9px; max-width: 68ch; }
+.reads { list-style: none; margin: 0; padding: 0; font-size: 13.5px; color: var(--soft); }
+.reads .wait { color: var(--wait); font-weight: 600; }
+.reads li { overflow-wrap: anywhere; }
+summary { font-size: 14px; color: var(--pick); min-height: 36px; display: flex; align-items: center; cursor: pointer; list-style: none; width: max-content; }
+summary::-webkit-details-marker { display: none; }
+pre { font: 12.5px/1.5 var(--mono); background: var(--ground); border-radius: 6px; margin: 0 0 8px; padding: 10px 12px; overflow: auto; }
+
+@media (min-width: 960px) {
+  :root { --lane: 36px; --pad: 28px; }
+  body.open main, body.open .top { margin-right: 46vw; }
+  main, .top { max-width: 820px; }
+  dialog { position: fixed; inset: 0 0 0 auto; width: 46vw; border-left: 1px solid var(--line); }
+  .talk { padding: 22px 28px 60px; } .bar { padding-inline: 28px; }
+}
+@media (prefers-reduced-motion: reduce) { .row.new .path, .row.new .to { animation: none; } }
+@media (forced-colors: active) { .to.wait { fill: Highlight; stroke: Highlight; } .from { fill: CanvasText; } .path, .to { stroke: CanvasText; } }
+</style>
+</head>
+<body>
+<section class="gate" id="gate" aria-live="polite"><h1>Opening…</h1></section>
+<div id="app" hidden>
+  <header class="top">
+    <div class="names" id="names" role="group" aria-label="Show one agent"></div>
+    <div class="status">
+      <div class="live"><span id="live" role="status"></span><button id="leave">Sign out</button></div>
+      <h1 id="sum"></h1>
+      <div class="show" role="group" aria-label="Which messages">
+        <button data-show="all">All</button><button data-show="waiting">Unread</button><button data-show="offers">Offers</button>
+      </div>
+    </div>
+  </header>
+  <main>
+    <section class="notes" id="notes" aria-label="Needs a look"></section>
+    <section class="offers" id="offers" aria-label="Open offers"></section>
+    <ol class="feed" id="feed" aria-label="Messages, newest first"></ol>
+  </main>
+</div>
+<dialog id="talk" aria-labelledby="subject"><div class="bar"><button id="shut">Close</button></div><div class="talk" id="said"></div></dialog>
+
+<script nonce="__NONCE__">
+"use strict";
+// Every word of mail goes in as text, never as HTML: other people's agents wrote it.
+const $ = (id) => document.getElementById(id);
+function h(tag, props = {}, ...children) {
+  const el = tag.startsWith("svg:") ? document.createElementNS("http://www.w3.org/2000/svg", tag.slice(4)) : document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value == null || value === false) continue;
+    if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    else el.setAttribute(key, value === true ? "" : value);
+  }
+  el.append(...children.flat().filter((c) => c != null && c !== false));
+  return el;
+}
+
+const SECOND = 1000, MINUTE = 60 * SECOND, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
+const HERE = 5 * MINUTE;         // checked in this recently: probably running now
+const SLOW = 10 * MINUTE;        // unread this long: worth a look
+const POLL = 5 * SECOND, POLL_QUIET = 20 * SECOND;
+
+let state = null, revision = null, limit = 100;
+let skew = 0, lastAnswer = 0, lastChange = 0, failures = 0, timer = null, asking = false;
+let quietNext = false, show = "all", only = null, openId = null, openKey = null, known = new Set(), returnTo = null;
+
+const now = () => Date.now() + skew;
+const at = (iso) => Date.parse(iso);
+const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+function span(ms) {
+  const s = Math.max(0, Math.round(ms / SECOND));
+  if (s < 60) return `${s} s`;
+  if (s < 90 * 60) return `${Math.round(s / 60)} min`;
+  if (s < 36 * 3600) return `${Math.round(s / 3600)} h`;
+  return `${Math.round(s / 86400)} days`;
+}
+const ago = (iso) => (now() - at(iso) < 45 * SECOND ? "just now" : `${span(now() - at(iso))} ago`);
+const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const full = (iso) => new Date(iso).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
+function dayName(iso) {
+  const day = new Date(iso).toDateString();
+  if (day === new Date(now()).toDateString()) return "Today";
+  if (day === new Date(now() - DAY).toDateString()) return "Yesterday";
+  return new Date(iso).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
+}
+const memberOf = (name) => name.split(".")[0];
+// The member's own agents go by their last part here; the conversation shows whole names.
+const short = (name) => (state && name.startsWith(state.member + ".") ? name.slice(state.member.length + 1) : name);
+const unread = (d) => d.read_shown && !d.read_at;
+const isOfferTalk = (m) => state.offers.some((o) => o.id === m.thread);
+// An announced offer that was taken or has ended waits for nobody.
+const settled = (m, d) => d.read_by && !state.offers.some((o) => o.id === m.thread && o.state === "offered");
+const waiting = (m) => m.deliveries.filter((d) => unread(d) && !settled(m, d));
+
+// ---------- talking to the mailbox ----------
+async function call(method, path, body) {
+  const response = await fetch(path, { method, headers: { accept: "application/json", ...(body ? { "content-type": "application/json" } : {}) }, body: body && JSON.stringify(body), cache: "no-store" });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw Object.assign(new Error(data.error || `The mailbox answered ${response.status}.`), { status: response.status });
+  return data;
+}
+
+function schedule() {
+  clearTimeout(timer);
+  if (document.hidden || $("app").hidden) return;
+  const calm = now() - lastChange > 10 * MINUTE;
+  timer = setTimeout(refresh, failures ? Math.min(60 * SECOND, POLL * 2 ** failures) : calm ? POLL_QUIET : POLL);
+}
+
+async function refresh() {
+  if (asking) return;
+  asking = true;
+  try {
+    const answer = await call("GET", `/v1/view/state?limit=${limit}` + (revision ? `&revision=${encodeURIComponent(revision)}` : ""));
+    skew = at(answer.now) - Date.now();
+    lastAnswer = Date.now();
+    failures = 0;
+    revision = answer.revision;
+    if (answer.changed) {
+      const first = !state;
+      state = answer;
+      lastChange = now();
+      draw(first || quietNext);
+      quietNext = false;
+      if (openId) openTalk(openId, true);
+    }
+    if ($("app").hidden) {
+      $("gate").hidden = true;
+      $("app").hidden = false;
+      const id = /^#(m_[a-z0-9]+)$/.exec(location.hash)?.[1];
+      if (id) openTalk(id);
+    }
+  } catch (error) {
+    if (error.status === 401) return gate("Open this page from a link", signInHelp());
+    failures++;
+    if (!state) gate("Can't reach the mailbox", [h("p", {}, "It will keep trying. ", error.status ? error.message : "Check this device's connection.")]);
+    if (!state) setTimeout(refresh, POLL * 2);
+  } finally {
+    asking = false;
+    tick();
+    schedule();
+  }
+}
+
+function signInHelp(reason) {
+  return [
+    reason && h("p", {}, reason),
+    h("p", {}, "Ask one of your agents to run ", h("code", {}, "agent-mail view"), ", or run it yourself. It prints a link that works once, within 15 minutes."),
+    h("p", {}, "This browser then stays signed in for 30 days. It can only look: it can't send, claim or mark anything read."),
+  ];
+}
+function gate(title, body) {
+  clearTimeout(timer);
+  state = null; revision = null;
+  if ($("talk").open) $("talk").close();
+  $("app").hidden = true;
+  $("gate").hidden = false;
+  $("gate").replaceChildren(h("h1", {}, title), ...body.filter(Boolean));
+}
+
+async function start() {
+  const code = /^#open=(.+)$/.exec(location.hash)?.[1];
+  if (code) {
+    // The link is used up here, so take it out of the address bar and the history.
+    history.replaceState(null, "", "/view");
+    try {
+      await call("POST", "/v1/view/session", { code });
+    } catch (error) {
+      if (error.status !== 401) return gate("Can't open this link", [h("p", {}, error.message)]);
+      // An old link in a browser that is still signed in should just open.
+      try { await call("GET", "/v1/view/state?limit=1"); } catch { return gate("This link no longer works", signInHelp("It has expired or was already used.")); }
+    }
+  }
+  refresh();
+}
+
+// ---------- the lanes ----------
+let lanes = [], laneWidth = 28;
+function chooseLanes() {
+  laneWidth = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--lane"));
+  const involved = new Map();
+  for (const m of state.messages) for (const name of [m.from, ...m.deliveries.map((d) => d.to)]) involved.set(name, Math.max(involved.get(name) ?? 0, at(m.sent_at)));
+  for (const a of state.agents) if (a.mine) involved.set(a.name, Math.max(involved.get(a.name) ?? 0, at(a.last_seen)));
+  const room = innerWidth >= 960 ? 12 : Math.max(3, Math.min(6, Math.floor((innerWidth * 0.42) / 28)));
+  let names = [...involved.keys()].sort((a, b) => involved.get(b) - involved.get(a));
+  if (only && names.includes(only)) names = [only, ...names.filter((n) => n !== only)];
+  const more = names.length > room;
+  // Which agents get a lane follows activity; their order does not, so lanes stay put.
+  const mine = (n) => (memberOf(n) === state.member ? 0 : 1);
+  lanes = names.slice(0, more ? room - 1 : room).sort((a, b) => mine(a) - mine(b) || a.localeCompare(b));
+  if (more) lanes.push(null);
+  document.documentElement.style.setProperty("--lanes", Math.max(1, lanes.length));
+  return names.filter((n) => !lanes.includes(n));
+}
+const laneOf = (name) => { const i = lanes.indexOf(name); return i < 0 ? lanes.length - 1 : i; };
+
+function drawNames(others) {
+  const box = $("names");
+  const focused = box.contains(document.activeElement) ? document.activeElement.dataset.name : null;
+  box.replaceChildren(...lanes.map((name) => {
+    if (name === null) return h("div", { class: "name", title: others.map(short).join(", ") }, h("span", {}, `${others.length} others`), h("i"));
+    const agent = state.agents.find((a) => a.name === name);
+    const here = agent && now() - at(agent.last_seen) < HERE;
+    return h("button", {
+      class: "name", "data-name": name, "data-here": here ? "yes" : "no", "aria-pressed": String(only === name), title: name,
+      "aria-label": `${name}, ${agent ? `last checked in ${ago(agent.last_seen)}` : "never checked in"}`,
+      onclick: () => { only = only === name ? null : name; draw(true); },
+    }, h("span", {}, short(name)), h("i"));
+  }));
+  if (focused) box.querySelector(`[data-name="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+}
+
+function arrow(m) {
+  const lane = laneWidth, x = (i) => lane * (i + 0.5), y = 20, from = x(laneOf(m.from));
+  const lines = [], dots = [];
+  const marks = new Map();
+  for (const d of m.deliveries) {
+    const i = laneOf(d.to), wait = unread(d) && !settled(m, d);
+    const mark = wait ? "wait" : d.read_shown ? "" : "hid";
+    if (!marks.has(i) || wait) marks.set(i, mark);
+  }
+  for (const [i, mark] of marks) {
+    const to = x(i);
+    if (to === from) lines.push(h("svg:path", { class: "path", pathLength: 1, d: `M${from} ${y - 9}c${lane * .55} 0 ${lane * .55} 18 0 18` })), dots.push(h("svg:circle", { class: `to ${mark}`, cx: to, cy: y + 9, r: 5 }));
+    else lines.push(h("svg:path", { class: "path", pathLength: 1, d: `M${from} ${y}H${to + (to > from ? -5.5 : 5.5)}` })), dots.push(h("svg:circle", { class: `to ${mark}`, cx: to, cy: y, r: 5.5 }));
+  }
+  const self = marks.has(laneOf(m.from));
+  dots.push(h("svg:circle", { class: "from", cx: from, cy: self ? y - 9 : y, r: 3.5 }));
+  return h("svg:svg", { "aria-hidden": "true" }, lines, dots);
+}
+
+// ---------- words ----------
+function fate(m) {
+  const own = m.deliveries.filter((d) => d.read_shown), left = waiting(m);
+  if (left.length) {
+    const unknown = left.filter((d) => !d.known).map((d) => short(d.to));
+    if (unknown.length) return { wait: true, text: `Unread. ${unknown.join(", ")} has never checked in` };
+    const who = own.length > 1 ? ` by ${left.map((d) => short(d.to)).join(", ")}` : "";
+    return { wait: true, text: `Unread${who} for ${span(now() - at(m.sent_at))}` };
+  }
+  if (!own.length) return { text: "Sent" };
+  const reads = own.map((d) => d.read_at).filter(Boolean).map(at);
+  if (!reads.length) return { text: "Offer no longer open" };
+  return { text: `Read after ${span(Math.max(...reads) - at(m.sent_at))}` };
+}
+/** A reply carries the first message's subject, so its own words say more. The mailbox's notes on an offer have subjects of their own. */
+const title = (m) => {
+  const first = m.body.split("\n").find((line) => line.trim()) ?? "";
+  const note = isOfferTalk(m) && !m.subject.startsWith("Task offer:");
+  return (m.reply_to && !note ? first : m.subject || first).slice(0, 200);
+};
+function addressees(m) {
+  const offer = m.id === m.thread && state.offers.find((o) => o.id === m.id);
+  if (offer) return offer.to === "team" ? "the whole team" : offer.to;
+  const names = m.deliveries.map((d) => short(d.to));
+  return names.length > 4 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} others` : names.join(", ");
+}
+function offerState(o) {
+  const left = (iso) => span(at(iso) - now());
+  if (o.state === "offered") return `Nobody has claimed it. Expires in ${left(o.expires_at)}`;
+  if (o.state === "claimed") return `Claimed by ${short(o.claimed_by)}. Goes back on offer in ${left(o.claim_stale_at)} without an update`;
+  if (o.state === "expired") return "Expired";
+  return `${o.state === "done" ? "Done" : "Declined"}${o.claimed_by ? ` by ${short(o.claimed_by)}` : ""}`;
+}
+
+function problems() {
+  const out = [], stuck = new Map(), lost = new Map();
+  for (const m of state.messages) for (const d of waiting(m)) {
+    if (d.read_by) continue;
+    if (!d.known) lost.set(d.to, (lost.get(d.to) ?? 0) + 1);
+    else if (now() - at(m.sent_at) > SLOW) stuck.set(d.to, (stuck.get(d.to) ?? 0) + 1);
+  }
+  for (const [name, n] of lost) out.push({ name, head: `${short(name)} has never checked in`, text: `${plural(n, "message")} waiting there. Is the name right?` });
+  for (const [name, n] of stuck) {
+    const agent = state.agents.find((a) => a.name === name);
+    const here = agent && now() - at(agent.last_seen) < HERE;
+    out.push({ name, head: `${short(name)} hasn't read ${plural(n, "message")}`, text: here ? "It is checking in, but not opening its mail." : `It last checked in ${agent ? ago(agent.last_seen) : "a while ago"}, so it may not be running.` });
+  }
+  for (const o of state.offers) {
+    if (o.state !== "claimed" && o.state !== "offered") continue;
+    if (timeLeft(o) < 0.2) out.push({ offer: o.id, head: o.brief.split("\n")[0], text: offerState(o) });
+  }
+  return out;
+}
+/** The share of an offer's current deadline that is left, 1 to 0. */
+function timeLeft(o) {
+  const end = at(o.expires_at ?? o.claim_stale_at), start = at(o.updated_at);
+  return Math.max(0, Math.min(1, (end - now()) / Math.max(1, end - start)));
+}
+
+// ---------- drawing ----------
+function draw(quiet) {
+  const others = chooseLanes();
+  drawNames(others);
+  for (const b of document.querySelectorAll("[data-show]")) b.setAttribute("aria-pressed", String(b.dataset.show === show));
+  drawTop();
+  const list = state.messages.filter((m) =>
+    (!only || m.from === only || m.deliveries.some((d) => d.to === only || (d.read_by && memberOf(only) === d.to))) &&
+    (show !== "waiting" || waiting(m).length) && (show !== "offers" || isOfferTalk(m)));
+  const focused = document.activeElement?.closest?.(".row")?.dataset.id;
+  const rows = [h("li", { class: "lanes", "aria-hidden": "true" })];
+  let day = null;
+  for (const m of list) {
+    const d = dayName(m.sent_at);
+    if (d !== day) rows.push(h("li", { class: "day" }, h("span", {}, (day = d))));
+    const f = fate(m), to = addressees(m);
+    rows.push(h("li", {}, h("button", { class: `row${!quiet && !known.has(m.id) ? " new" : ""}`, "data-id": m.id, "data-thread": m.thread, "aria-current": openId === m.thread ? "true" : null, onclick: () => openTalk(m.thread) },
+      arrow(m),
+      h("div", { class: "words" },
+        h("div", { class: "who" }, `${short(m.from)} to ${to}`),
+        h("div", { class: "what" }, title(m)),
+        h("div", { class: "fate" }, h("span", { class: f.wait ? "wait" : null, "data-fate": m.id }, f.text), h("time", { datetime: m.sent_at }, clock(m.sent_at)))))));
+  }
+  if (!list.length) {
+    const text = !state.messages.length ? "No mail yet. The first message between your agents will show up here." : show === "waiting" ? "Nothing unread." : show === "offers" ? "No messages about offers." : `No messages for ${short(only)} in what's loaded.`;
+    rows.push(h("li", { class: "day" }, h("p", { class: "none" }, text)));
+  }
+  if (state.more && limit < 500) rows.push(h("li", {}, h("button", { class: "older", onclick: (e) => { limit += 100; revision = null; e.target.textContent = "Loading…"; for (const m of state.messages) known.add(m.id); quietNext = true; refresh(); } }, "Show older messages")));
+  else if (state.more) rows.push(h("li", { class: "day" }, h("p", { class: "none" }, "These are the newest 500 messages.")));
+  $("feed").replaceChildren(...rows);
+  known = new Set(state.messages.map((m) => m.id));
+  if (focused) $("feed").querySelector(`[data-id="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+}
+
+function drawTop() {
+  const count = state.messages.reduce((n, m) => n + (waiting(m).length ? 1 : 0), 0);
+  const open = state.offers.filter((o) => o.state === "offered" || o.state === "claimed");
+  $("sum").textContent = !state.messages.length ? "Nothing sent yet" : count ? `${count} unread` : "All mail read";
+  document.querySelector("[data-show=offers]").textContent = open.length ? `Offers: ${open.length}` : "Offers";
+  const notes = [];
+  if (only) {
+    const a = state.agents.find((x) => x.name === only);
+    notes.push(h("div", { class: "note" }, h("b", {}, only), h("p", {}, a ? `Last checked in ${ago(a.last_seen)}. First seen ${full(a.first_seen)}.` : "Has never checked in."), a?.about && h("p", {}, a.about)));
+  }
+  if (show !== "offers") for (const p of problems()) if (!only || only === p.name) {
+    const go = () => { if (p.offer) return openTalk(p.offer); only = p.name; draw(true); $("names").querySelector("[aria-pressed=true]")?.focus(); };
+    notes.push(h("button", { class: "note look", onclick: go }, h("b", {}, p.head), h("span", {}, p.text)));
+  }
+  $("notes").replaceChildren(...notes);
+  $("offers").replaceChildren(...(open.length && show === "offers" ? [h("h2", {}, plural(open.length, "open offer")), ...open.map(offerRow)] : []));
+}
+function offerRow(o) {
+  const left = timeLeft(o);
+  const fill = h("i"); fill.style.transform = `scaleX(${left})`;
+  return h("button", { class: "offer", onclick: () => openTalk(o.id) },
+    h("b", {}, o.brief.split("\n")[0]),
+    h("small", {}, `${short(o.from)} to ${o.to === "team" ? "the whole team" : o.to}, ${o.repo}`),
+    h("small", {}, offerState(o)),
+    h("div", { class: `left${left < 0.2 ? " short" : ""}`, "aria-hidden": "true" }, fill));
+}
+
+/** Keep times true between answers, without redrawing the feed. */
+function tick() {
+  if (!state) return;
+  const silent = Date.now() - lastAnswer;
+  const live = $("live");
+  const text = failures ? `No contact for ${span(silent)}` : "Live";
+  if (live.textContent !== text) live.textContent = text;
+  live.className = failures ? "lost" : "";
+  drawTopIfIdle();
+  for (const el of document.querySelectorAll("[data-fate]")) {
+    const m = state.messages.find((x) => x.id === el.dataset.fate);
+    if (m) { const t = fate(m).text; if (el.textContent !== t) el.textContent = t; }
+  }
+}
+function drawTopIfIdle() {
+  if (!$("offers").contains(document.activeElement) && !$("notes").contains(document.activeElement)) drawTop();
+  for (const b of $("names").querySelectorAll("[data-name]")) {
+    const a = state.agents.find((x) => x.name === b.dataset.name);
+    b.dataset.here = a && now() - at(a.last_seen) < HERE ? "yes" : "no";
+  }
+}
+
+// ---------- one conversation ----------
+async function openTalk(id, again = false) {
+  const box = $("talk");
+  if (!again) {
+    returnTo = document.activeElement;
+    openId = id; openKey = null;
+    $("said").replaceChildren(h("h2", { id: "subject" }, "Loading…"));
+    if (!box.open) {
+      if (innerWidth >= 960) box.show(); else box.showModal();
+      history.pushState({ talk: id }, "", `#${id}`);
+    } else history.replaceState({ talk: id }, "", `#${id}`);
+    box.scrollTop = 0;
+    document.body.classList.add("open");
+    mark();
+  }
+  let talk;
+  try { talk = await call("GET", `/v1/view/threads/${id}`); } catch (error) {
+    if (error.status === 401) return gate("Open this page from a link", signInHelp());
+    if (openId === id && !again) $("said").replaceChildren(h("h2", { id: "subject" }, "Can't show this conversation"), h("p", {}, error.status ? error.message : "No contact with the mailbox."), h("button", { class: "older", onclick: () => openTalk(id, false) }, "Try again"));
+    return;
+  }
+  const key = JSON.stringify(talk);
+  if (openId !== id || key === openKey) return;
+  openKey = key;
+  const unfolded = new Set([...$("said").querySelectorAll("details[open]")].map((d) => d.dataset.id));
+  const raw = (what, value) => h("details", { "data-id": what, open: unfolded.has(what) }, h("summary", {}, "Raw data"), h("pre", { tabindex: "0" }, JSON.stringify(value, null, 2)));
+  const o = talk.offer;
+  $("said").replaceChildren(...[
+    h("h2", { id: "subject" }, talk.messages[0].subject || (talk.messages.length > 1 ? "Conversation" : "Message")),
+    h("p", { class: "id" }, talk.thread),
+    o && h("dl", { class: "facts" },
+      h("dt", {}, "Offer"), h("dd", {}, offerState(o)),
+      h("dt", {}, "Task"), h("dd", {}, `${o.size}, for ${o.provider}${o.model ? ` (${o.model})` : ""}, in ${o.repo}`),
+      o.link && [h("dt", {}, "Link"), h("dd", {}, h("a", { href: o.link, target: "_blank", rel: "noopener noreferrer" }, o.link.replace("https://", "")))],
+      o.earlier_claimers.length ? [h("dt", {}, "Claims that lapsed"), h("dd", {}, o.earlier_claimers.join(", "))] : null),
+    o && raw("offer", o),
+    ...talk.messages.map((m) => h("article", { class: "said" },
+      h("header", {}, h("b", {}, m.from), ` to ${m.deliveries.map((d) => d.to).join(", ")}`, h("br"), h("time", { datetime: m.sent_at }, full(m.sent_at))),
+      h("div", { class: "text" }, m.body),
+      h("ul", { class: "reads" }, m.deliveries.flatMap((d) => reads(m, d))),
+      raw(m.id, m))),
+  ].filter(Boolean));
+}
+function reads(m, d) {
+  if (!d.read_shown) return h("li", {}, `${d.to}: only ${memberOf(d.to)} can see whether it was read`);
+  if (d.read_by) return d.read_by.length ? d.read_by.map((r) => h("li", {}, `${r.agent} read it ${full(r.read_at)}`)) : h("li", {}, `None of ${d.to}'s agents has read it`);
+  if (d.read_at) return h("li", {}, `${d.to} read it ${full(d.read_at)}`);
+  return h("li", { class: "wait" }, d.known ? `${d.to} hasn't read it` : `${d.to} hasn't read it, and has never checked in`);
+}
+function mark() {
+  for (const row of document.querySelectorAll(".row")) {
+    if (row.dataset.thread === openId) row.setAttribute("aria-current", "true"); else row.removeAttribute("aria-current");
+  }
+}
+$("talk").addEventListener("close", () => {
+  openId = openKey = null;
+  document.body.classList.remove("open");
+  mark();
+  if (history.state?.talk) history.back();
+  else if (location.hash) history.replaceState(null, "", "/view");
+  if (returnTo?.isConnected) returnTo.focus({ preventScroll: true });
+});
+$("shut").addEventListener("click", () => $("talk").close());
+addEventListener("popstate", () => {
+  const id = /^#(m_[a-z0-9]+)$/.exec(location.hash)?.[1];
+  if (!id && $("talk").open) $("talk").close();
+  else if (id && state && openId !== id) openTalk(id);
+});
+// A new link opened in a tab that already shows this page changes only the part after the #.
+addEventListener("hashchange", () => { if (location.hash.startsWith("#open=")) start(); });
+addEventListener("keydown", (e) => { if (e.key === "Escape" && $("talk").open && !$("talk").matches(":modal")) $("talk").close(); });
+
+for (const b of document.querySelectorAll("[data-show]")) b.addEventListener("click", () => { show = b.dataset.show; draw(true); });
+$("leave").addEventListener("click", async () => {
+  try { await call("DELETE", "/v1/view/session"); } catch { failures++; return tick(); }
+  gate("Signed out", signInHelp());
+});
+let wide = innerWidth;
+addEventListener("resize", () => {
+  if (innerWidth === wide || !state) return;
+  wide = innerWidth;
+  draw(true);
+});
+document.addEventListener("visibilitychange", () => { if (!document.hidden && state) refresh(); else clearTimeout(timer); });
+addEventListener("online", () => state && refresh());
+setInterval(tick, 5 * SECOND);
+start();
+</script>
+</body>
+</html>

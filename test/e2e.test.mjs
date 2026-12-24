@@ -430,6 +430,145 @@ test("a message to several agents, and reply goes to everyone else on it", async
   assert.equal((await api(b, "GET", "/v1/inbox")).data.messages.length, 0);
 });
 
+// Opens the state view as a browser would: a one-time link, then its session cookie.
+async function openView(member) {
+  const made = await api(null, "POST", "/v1/view/links", null, { token: member.token });
+  assert.equal(made.status, 201, made.text);
+  const code = made.data.url.split("#open=")[1];
+  const opened = await api(null, "POST", "/v1/view/session", { code }, { token: null });
+  assert.equal(opened.status, 200, opened.text);
+  const setCookie = opened.headers.get("set-cookie");
+  const cookie = setCookie.split(";")[0];
+  const view = (method, path, headers = {}) => api(null, method, `/v1/view/${path}`, null, { token: null, headers: { cookie, ...headers } });
+  return { made, code, setCookie, cookie, view };
+}
+
+test("view: a link opens it once, for reading only, and nothing else opens it", async () => {
+  const vera = await addMember("vera");
+  const { made, code, setCookie, cookie, view } = await openView(vera);
+  assert.ok(made.data.url.startsWith(`${URL_BASE}/view#open=`));
+  const minutes = (Date.parse(made.data.expires_at) - Date.now()) / 60_000;
+  assert.ok(minutes > 13 && minutes < 16, `the link lasts about 15 minutes, not ${minutes}`);
+  for (const flag of ["HttpOnly", "Secure", "SameSite=Strict"]) assert.ok(setCookie.includes(flag), flag);
+  assert.equal((await api(null, "POST", "/v1/view/session", { code }, { token: null })).status, 401, "a link works once");
+  assert.equal((await api(null, "POST", "/v1/view/session", { code: "made-up" }, { token: null })).status, 401);
+  assert.equal((await api(null, "POST", "/v1/view/links", null, { token: null })).status, 401);
+  assert.equal((await api(null, "POST", "/v1/view/links", null, { token: ADMIN_TOKEN })).status, 403, "the admin token reads no mail");
+
+  assert.equal((await view("GET", "state")).status, 200);
+  assert.equal((await api(null, "GET", "/v1/view/state", null, { token: null })).status, 401);
+  assert.equal((await api(null, "GET", "/v1/view/state", null, { token: null, headers: { cookie: "__Host-agent_mail_view=made-up" } })).status, 401);
+  assert.equal((await view("GET", "state", { origin: "https://elsewhere.example" })).status, 403);
+  // The session is not a member token: it opens nothing outside the view.
+  const session = cookie.split("=")[1];
+  for (const [method, path, body] of [["GET", "/v1/inbox"], ["POST", "/v1/messages", { to: vera.name, body: "x" }], ["POST", "/v1/view/links"]]) {
+    assert.equal((await api(null, method, path, body, { token: null, headers: { cookie } })).status, 401, `${method} ${path} by cookie`);
+    assert.equal((await api(null, method, path, body, { token: session })).status, 401, `${method} ${path} by session as token`);
+  }
+
+  const second = await openView(vera);
+  assert.equal((await view("DELETE", "session")).status, 200);
+  assert.equal((await view("GET", "state")).status, 401, "signed out");
+  assert.equal((await second.view("GET", "state")).status, 200, "another browser stays signed in");
+  await admin("POST", `/v1/admin/members/${vera.name}/rotate`);
+  assert.equal((await second.view("GET", "state")).status, 401, "a new token ends every view session");
+});
+
+test("view: shows all of the member's agents and nothing of others, and leaves no trace", async () => {
+  const [wes, zoe] = [await addMember("wes"), await addMember("zoe")];
+  const as = (member, suffix) => (method, path, body) => api(`${member.name}.${suffix}`, method, path, body, { token: member.token });
+  const [a, b, z] = [as(wes, "a"), as(wes, "b"), as(zoe, "z")];
+  const long = "First line.\n" + "x".repeat(5000);
+  const first = (await a("POST", "/v1/messages", { to: `${wes.name}.b`, subject: "Plan", body: long })).data.message;
+  const out = (await b("POST", "/v1/messages", { to: `${zoe.name}.z`, body: "Can you look?" })).data.message;
+  const secret = (await z("POST", "/v1/messages", { to: `${zoe.name}.q`, body: "Only for Zoe." })).data.message;
+  const { view } = await openView(wes);
+  // Offers to the whole team, which other tests make, are every member's to see: leave them out here.
+  const state = async (query = "") => {
+    const { data } = await view("GET", `state${query}`);
+    return { ...data, messages: data.messages.filter((m) => !data.offers.some((o) => o.id === m.thread)) };
+  };
+  const seenBefore = (await state()).agents;
+
+  const one = await state();
+  assert.equal(one.member, wes.name);
+  assert.deepEqual(one.messages.map((m) => m.id), [out.id, first.id], "newest first, both directions, nothing between others");
+  assert.ok(!JSON.stringify(one).includes("Only for Zoe"));
+  const planned = one.messages[1];
+  assert.equal(planned.body_chars, long.length);
+  assert.ok(planned.body.length < 300, "the overview holds only the start of a long message");
+  assert.deepEqual(planned.deliveries, [{ to: `${wes.name}.b`, read_at: null, read_shown: true, known: true }]);
+
+  // Looking neither marks mail read nor counts as checking in.
+  assert.equal((await view("GET", `threads/${first.id}`)).data.messages[0].body, long);
+  assert.deepEqual((await state()).agents, seenBefore);
+  assert.ok(!one.agents.some((x) => x.name === wes.name), "the member's own name never checked in");
+  assert.equal((await b("GET", "/v1/inbox")).data.messages[0].read, false);
+  assert.equal((await view("GET", `threads/${secret.id}`)).status, 404);
+
+  // Another member's read marks are theirs.
+  await z("GET", "/v1/inbox?ack=1");
+  await b("GET", "/v1/inbox?ack=1");
+  const read = await state();
+  assert.deepEqual(read.messages[0].deliveries, [{ to: `${zoe.name}.z`, read_at: null, read_shown: false, known: true }]);
+  assert.ok(Date.parse(read.messages[1].deliveries[0].read_at) > 0);
+
+  assert.deepEqual([(await state("?limit=1")).messages.length, (await state("?limit=1")).more], [1, true]);
+});
+
+test("view: says when nothing changed, and when something did", async () => {
+  const uma = await addMember("uma");
+  const { view } = await openView(uma);
+  // Other tests may write to the same mailbox, so a quiet moment can take a few tries.
+  let same, revision;
+  for (let i = 0; i < 20 && same?.changed !== false; i++) {
+    revision = (await view("GET", "state")).data.revision;
+    same = (await view("GET", `state?revision=${revision}`)).data;
+  }
+  assert.equal(same.changed, false);
+  assert.equal(same.messages, undefined);
+  await api(`${uma.name}.a`, "POST", "/v1/messages", { to: `${uma.name}.typo`, body: "hello" }, { token: uma.token });
+  const next = (await view("GET", `state?revision=${revision}`)).data;
+  assert.equal(next.changed, true);
+  assert.equal(next.messages[0].deliveries[0].known, false, "nobody ever checked in under that name");
+});
+
+testWithLastingOffers("view: an offer shows its state and which of the member's agents read it", async () => {
+  const [ned, amy] = [await addMember("ned"), await addMember("amy")];
+  const offer = (await api(ned.name, "POST", "/v1/offers", { to: amy.name, brief: "Tidy up", repo: "acme/web", size: "small", provider: "Codex" }, { token: ned.token })).data.offer;
+  await api(`${amy.name}.a`, "GET", "/v1/inbox?ack=1", null, { token: amy.token });
+  const [theirs, mine] = [(await openView(amy)).view, (await openView(ned)).view];
+  const got = (await theirs("GET", "state")).data;
+  assert.deepEqual(got.offers.filter((o) => o.id === offer.id), [offer]);
+  assert.deepEqual(got.messages.find((m) => m.id === offer.id).deliveries[0].read_by.map((r) => r.agent), [`${amy.name}.a`]);
+  assert.deepEqual((await mine("GET", "state")).data.messages.find((m) => m.id === offer.id).deliveries, [
+    { to: amy.name, read_at: null, read_shown: false, known: true, read_by: [] },
+  ]);
+  await api(`${amy.name}.a`, "POST", `/v1/offers/${offer.id}/claim`, {}, { token: amy.token });
+  const thread = (await mine("GET", `threads/${offer.id}`)).data;
+  assert.equal(thread.offer.claimed_by, `${amy.name}.a`);
+  assert.equal(thread.messages.length, 2);
+});
+
+test("view: the page lets only its own script run, and the script prints a link to it", async () => {
+  const page = await api(null, "GET", "/view", null, { token: null });
+  assert.equal(page.status, 200);
+  const policy = page.headers.get("content-security-policy");
+  const nonce = /script-src 'nonce-([^']+)'/.exec(policy)[1];
+  assert.match(policy, /default-src 'none'/);
+  assert.match(policy, /frame-ancestors 'none'/);
+  assert.ok(!policy.includes("unsafe-inline"));
+  assert.ok(page.text.includes(`<script nonce="${nonce}">`));
+  assert.ok(!page.text.includes("__NONCE__"));
+  assert.notEqual((await api(null, "GET", "/view", null, { token: null })).headers.get("content-security-policy"), policy);
+  for (const unsafe of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"]) {
+    assert.ok(!page.text.includes(unsafe), `the page must show mail as text; ${unsafe} would let a message run code`);
+  }
+  const printed = cli("sh", name("viewer"), ["view"]);
+  assert.equal(printed.code, 0, printed.err);
+  assert.match(printed.out.trim(), /\/view#open=am_[A-Za-z0-9_-]+$/);
+});
+
 test("bad input gets a clear error", async () => {
   const a = name("strict");
   assert.equal((await api(a, "POST", "/v1/messages", { to: a, body: "   " })).status, 400);

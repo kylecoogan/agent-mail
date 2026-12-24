@@ -112,11 +112,11 @@ export function messageId(raw: unknown): string {
   return id;
 }
 
-export function limitNumber(raw: unknown): number {
+export function limitNumber(raw: unknown, max = MAX_LIMIT): number {
   if (raw == null || raw === "") return DEFAULT_LIMIT;
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1) throw new HttpError(400, "`limit` must be a whole number, 1 or more.");
-  return Math.min(n, MAX_LIMIT);
+  return Math.min(n, max);
 }
 
 /** Where an alerts call starts: the cursor the last one returned, or null when there is none yet. */
