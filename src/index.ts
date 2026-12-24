@@ -25,6 +25,7 @@ import {
 } from "./core";
 import { helpText } from "./help";
 import { handleMcp } from "./mcp";
+import { handleView, viewPage } from "./view";
 import { offeredTo, offerInput, offerStateFilter, renderOffer, renderOffers } from "./offers";
 
 export { Mailbox } from "./mailbox";
@@ -93,6 +94,10 @@ async function handleApi(request: Request, env: Env, url: URL, asText: boolean):
   if (path === "/v1/admin" || path.startsWith("/v1/admin/")) {
     const reply = await handleAdmin(request, env, route, () => readParams(request));
     return respond(asText, reply.text, reply.data, reply.status);
+  }
+  if (path.startsWith("/v1/view/")) {
+    const reply = await handleView(request, env, url, route, () => readParams(request));
+    return respond(asText, reply.text, reply.data, reply.status, { "cache-control": "no-store", ...reply.headers });
   }
   const auth = await authenticate(request, env);
   const me = identify(auth, request.headers.get("x-agent") ?? url.searchParams.get("agent"));
@@ -241,6 +246,7 @@ export default {
         const plain = { "content-type": "text/plain; charset=utf-8" };
         if (url.pathname === "/") return new Response(helpText(url.origin, retentionDays(env)), { headers: plain });
         if (url.pathname === "/healthz") return new Response("ok\n", { headers: plain });
+        if (url.pathname === "/view") return viewPage();
         if (url.pathname === "/cli") return new Response(CLI_SCRIPT, { headers: plain });
       }
       throw new HttpError(404, `Nothing at ${url.pathname}. GET / explains this service.`);

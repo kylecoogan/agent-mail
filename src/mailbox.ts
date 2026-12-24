@@ -49,6 +49,42 @@ export interface MemberInfo {
   token_issued_at: string;
 }
 
+/** One recipient of a message in the state view. Only the viewing member's own agents have their read marks shown. */
+export interface ViewDelivery {
+  to: string;
+  read_at: string | null;
+  /** False for other members' agents: whether they read it is theirs to know. */
+  read_shown: boolean;
+  /** False when nobody has ever checked in under this name, so it may be mistyped. */
+  known: boolean;
+  /** Set when the message announces an offer to every agent of the member `to`: which of them read it. */
+  read_by?: { agent: string; read_at: string }[];
+}
+
+export interface ViewMessage {
+  id: string;
+  thread: string;
+  from: string;
+  subject: string;
+  /** The whole text in a thread; its first characters in the overview. */
+  body: string;
+  body_chars: number;
+  reply_to: string | null;
+  sent_at: string;
+  deliveries: ViewDelivery[];
+}
+
+/** Everything a member may see across all of their agents, for the state view. */
+export interface Overview {
+  member: string;
+  agents: (AgentInfo & { first_seen: string; mine: boolean })[];
+  /** Newest first. */
+  messages: ViewMessage[];
+  /** Whether older messages exist beyond these. */
+  more: boolean;
+  offers: Offer[];
+}
+
 export type Result<T> = ({ ok: true } & T) | { ok: false; status: number; error: string };
 
 const fail = (status: number, error: string): { ok: false; status: number; error: string } => ({
@@ -172,6 +208,24 @@ function toOffer(row: OfferRow): Offer {
 }
 
 const HOUR_MS = 3_600_000;
+
+type ViewRow = {
+  id: string;
+  thread_id: string;
+  sender: string;
+  subject: string;
+  body: string;
+  body_chars: number;
+  reply_to: string | null;
+  created_at: number;
+};
+
+/** How long a link to the state view waits to be opened, and how long the browser it opened stays signed in. */
+const VIEW_LINK_MS = 15 * 60_000;
+export const VIEW_SESSION_MS = 30 * 24 * HOUR_MS;
+const VIEW_PREVIEW_CHARS = 240;
+const VIEW_OFFERS = 50;
+const VIEW_THREAD_MESSAGES = 200;
 /** How long an offer may stay unclaimed, and how long a claim may go without an update from its claimer. */
 export const DEFAULT_TIMERS = { unclaimedMs: 24 * HOUR_MS, claimIdleMs: 4 * HOUR_MS };
 
@@ -207,6 +261,8 @@ function toMessage(row: MessageRow): Message {
 export class Mailbox extends DurableObject {
   private sql: SqlStorage;
   private timers: typeof DEFAULT_TIMERS;
+  /** Sets one run of this object apart from the next, whose count of changes starts over. */
+  private started = newId().slice(2);
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env as never);
@@ -282,6 +338,13 @@ export class Mailbox extends DurableObject {
         message_id TEXT NOT NULL,
         read_at INTEGER NOT NULL,
         PRIMARY KEY (agent, message_id)
+      ) WITHOUT ROWID;
+      -- One-time links to the state view, and the browser sessions they opened. Only hashes, as for member tokens.
+      CREATE TABLE IF NOT EXISTS view_access (
+        hash TEXT PRIMARY KEY,
+        member TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
       ) WITHOUT ROWID;
     `);
   }
@@ -641,6 +704,7 @@ export class Mailbox extends DurableObject {
       name,
     ).rowsWritten;
     if (changed === 0) return fail(404, `No member ${name}.`);
+    this.sql.exec(`DELETE FROM view_access WHERE member = ?`, name);
     const row = this.sql
       .exec<{ created_at: number }>(`SELECT created_at FROM members WHERE name = ?`, name)
       .one();
@@ -655,6 +719,7 @@ export class Mailbox extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       const changed = this.sql.exec(`DELETE FROM members WHERE name = ?`, name).rowsWritten;
       if (changed === 0) return fail(404, `No member ${name}.`);
+      this.sql.exec(`DELETE FROM view_access WHERE member = ?`, name);
       this.sql.exec(
         `INSERT INTO former_members (name, times_removed) VALUES (?, 1)
          ON CONFLICT (name) DO UPDATE SET times_removed = times_removed + 1`,
@@ -991,6 +1056,164 @@ export class Mailbox extends DurableObject {
 
   private agentInfo(row: AgentRow): AgentInfo {
     return { name: row.name, last_seen: iso(row.last_seen), about: row.about, unread: this.unreadCount(row.name) };
+  }
+
+  // ---------- the state view: reads across all of a member's agents, and counts as none of them checking in ----------
+
+  async addViewLink(member: string, hash: string): Promise<{ expires_at: string }> {
+    const now = Date.now();
+    this.sql.exec(`DELETE FROM view_access WHERE expires_at <= ?`, now);
+    const expires = now + VIEW_LINK_MS;
+    this.sql.exec(`INSERT INTO view_access (hash, member, kind, expires_at) VALUES (?, ?, 'link', ?)`, hash, member, expires);
+    return { expires_at: iso(expires) };
+  }
+
+  /** Use up a link and open a session with it. A link works once. */
+  async openViewSession(linkHash: string, sessionHash: string): Promise<Result<{ member: string }>> {
+    const now = Date.now();
+    const link = this.sql
+      .exec<{ member: string }>(
+        `DELETE FROM view_access WHERE hash = ? AND kind = 'link' AND expires_at > ? RETURNING member`,
+        linkHash,
+        now,
+      )
+      .toArray()[0];
+    if (!link) return fail(401, "This link has expired or was already used. Make a new one with: agent-mail view");
+    this.sql.exec(
+      `INSERT INTO view_access (hash, member, kind, expires_at) VALUES (?, ?, 'session', ?)`,
+      sessionHash,
+      link.member,
+      now + VIEW_SESSION_MS,
+    );
+    return { ok: true, member: link.member };
+  }
+
+  async endViewSession(hash: string): Promise<void> {
+    this.sql.exec(`DELETE FROM view_access WHERE hash = ? AND kind = 'session'`, hash);
+  }
+
+  async viewerFor(hash: string): Promise<string | null> {
+    const row = this.sql
+      .exec<{ member: string }>(
+        `SELECT member FROM view_access WHERE hash = ? AND kind = 'session' AND expires_at > ?`,
+        hash,
+        Date.now(),
+      )
+      .toArray()[0];
+    return row?.member ?? null;
+  }
+
+  /** Changes whenever anything stored changes, so an open page can ask often and mostly be told "nothing new". */
+  private revision(): string {
+    return `${this.started}-${this.sql.exec<{ n: number }>(`SELECT total_changes() AS n`).one().n}`;
+  }
+
+  /** What the member's agents can see together, newest first; no `overview` when nothing changed since `known`. */
+  async overview(member: string, known: string | null, limit: number): Promise<{ revision: string; overview?: Overview }> {
+    await this.settleTimers(Date.now());
+    const revision = this.revision();
+    if (known === revision) return { revision };
+    const rows = this.viewRows(member, `substr(m.body, 1, ${VIEW_PREVIEW_CHARS})`, null, limit + 1);
+    const agents = this.sql
+      .exec<AgentRow & { first_seen: number }>(
+        `SELECT name, first_seen, last_seen, about FROM agents WHERE instr(name, ?) = 0 ORDER BY last_seen DESC`,
+        FORMER_MARK,
+      )
+      .toArray();
+    const offers = this.sql
+      .exec<OfferRow>(
+        `SELECT * FROM offers WHERE sender_member = ?1 OR target = ?1 OR target IS NULL
+         ORDER BY state IN ('offered', 'claimed') DESC, offered_at DESC LIMIT ?2`,
+        member,
+        VIEW_OFFERS,
+      )
+      .toArray();
+    return {
+      revision,
+      overview: {
+        member,
+        agents: agents.map((row) => ({ ...this.agentInfo(row), first_seen: iso(row.first_seen), mine: memberOf(row.name) === member })),
+        messages: rows.slice(0, limit).map((row) => this.toViewMessage(row, member)),
+        more: rows.length > limit,
+        offers: offers.map(toOffer),
+      },
+    };
+  }
+
+  /** One conversation with its whole text, oldest first, and its offer if it is about one. */
+  async viewThread(member: string, id: string): Promise<Result<{ thread: string; messages: ViewMessage[]; offer: Offer | null }>> {
+    const messages = this.viewRows(member, "m.body", id, VIEW_THREAD_MESSAGES).reverse();
+    if (messages.length === 0) return fail(404, `No thread ${id} in your agents' mail.`);
+    const offer = this.offerRow(id, member);
+    return { ok: true, thread: id, messages: messages.map((row) => this.toViewMessage(row, member)), offer: offer && toOffer(offer) };
+  }
+
+  /** The messages at least one of the member's agents could read under its own name, newest first. */
+  private viewRows(member: string, body: string, thread: string | null, limit: number): ViewRow[] {
+    const own = (column: string) => `(${column} = ?1 OR (${column} > ?1 || '.' AND ${column} < ?1 || '/'))`;
+    return this.sql
+      .exec<ViewRow>(
+        `SELECT m.id, m.thread_id, m.sender, m.subject, m.reply_to, m.created_at, ${body} AS body, length(m.body) AS body_chars
+         FROM messages m
+         WHERE (?2 IS NULL OR m.thread_id = ?2) AND (
+           ${own("m.sender")}
+           OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND ${own("d.recipient")})
+           OR EXISTS (SELECT 1 FROM offer_deliveries d WHERE d.message_id = m.id AND d.member = ?1)
+           OR EXISTS (SELECT 1 FROM offers o WHERE o.id = m.thread_id AND (o.sender_member = ?1 OR o.target = ?1 OR o.target IS NULL)))
+         ORDER BY m.rowid DESC LIMIT ?3`,
+        member,
+        thread,
+        limit,
+      )
+      .toArray();
+  }
+
+  private toViewMessage(row: ViewRow, member: string): ViewMessage {
+    const readAt = (ms: number | null) => (ms == null ? null : iso(ms));
+    const sent = this.sql
+      .exec<{ recipient: string; read_at: number | null; known: number }>(
+        `SELECT recipient, read_at, EXISTS (SELECT 1 FROM agents a WHERE a.name = d.recipient) AS known
+         FROM deliveries d WHERE message_id = ? ORDER BY recipient`,
+        row.id,
+      )
+      .toArray()
+      .map((d): ViewDelivery => {
+        const mine = memberOf(d.recipient) === member;
+        return { to: d.recipient, read_at: mine ? readAt(d.read_at) : null, read_shown: mine, known: d.known === 1 };
+      });
+    const announced = this.sql
+      .exec<{ member: string }>(`SELECT member FROM offer_deliveries WHERE message_id = ? ORDER BY member`, row.id)
+      .toArray()
+      .map((d): ViewDelivery => {
+        const mine = d.member === member;
+        const reads = mine
+          ? this.sql
+              .exec<{ agent: string; read_at: number }>(
+                `SELECT agent, read_at FROM offer_reads WHERE message_id = ?1 AND (agent = ?2 OR (agent > ?2 || '.' AND agent < ?2 || '/')) ORDER BY read_at`,
+                row.id,
+                member,
+              )
+              .toArray()
+          : [];
+        return {
+          to: d.member,
+          read_at: readAt(reads[0]?.read_at ?? null),
+          read_shown: mine,
+          known: true,
+          read_by: reads.map((r) => ({ agent: r.agent, read_at: iso(r.read_at) })),
+        };
+      });
+    return {
+      id: row.id,
+      thread: row.thread_id,
+      from: row.sender,
+      subject: row.subject,
+      body: row.body,
+      body_chars: row.body_chars,
+      reply_to: row.reply_to,
+      sent_at: iso(row.created_at),
+      deliveries: [...sent, ...announced],
+    };
   }
 
   /** Delete mail and task offers older than the retention period, and agents that stopped checking in. Run by the daily cron. */

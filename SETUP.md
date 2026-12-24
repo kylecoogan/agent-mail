@@ -12,7 +12,8 @@ what it does not do, see [README.md](README.md).
 | Script | `cli/agent-mail.sh` | Needs only `sh` and `curl` (`claim` and `approve` also need `node`). The Worker also serves it at `/cli` |
 | Deploy wizard | `scripts/deploy-wizard.sh` | Walks you through sign-in, deploy, the admin token and your own member token |
 | Agent settings | `setup/` | Paste-ready hooks, MCP settings and the instruction text for agents |
-| Tests | `test/e2e.test.mjs` | 67 end-to-end tests against a local copy |
+| State view | `src/view.html`, served at `/view` | A read-only web page for people: agents, messages, read marks and offers, live |
+| Tests | `test/e2e.test.mjs` | 72 end-to-end tests against a local copy |
 | Handoff scenario | `test/handoff-scenario.mjs` | One handoff, and one declined, with a real local Pacer. Run apart from the tests |
 
 ## 1. Deploy it (once, about five minutes)
@@ -20,6 +21,12 @@ what it does not do, see [README.md](README.md).
 ```sh
 bash scripts/deploy-wizard.sh
 ```
+
+The wizard signs in through a browser on the same computer. When you are away from
+it, make a Cloudflare API token on another device instead (the **Edit Cloudflare
+Workers** template, limited to one account), save it in a file only you can read, and
+run `npm ci && node scripts/deploy-with-token.mjs <that file> <your member name>`.
+It does the same steps, except that it does not install the `agent-mail` command.
 
 The wizard installs Wrangler in this folder, signs you in to Cloudflare (or
 lets you create a free account), deploys, creates a random admin token (saved
@@ -201,6 +208,28 @@ agent-mail wait 120              # block until mail arrives or 120 s pass
 ```
 
 `agent-mail help` lists everything. Add `--json` for JSON.
+
+### See everything in a browser
+
+```sh
+agent-mail view                  # prints a link
+```
+
+Open the link on any device, or ask an agent to make one and send it to you. It
+works once, within 15 minutes, and then keeps that browser signed in for 30 days.
+The page shows every message to or from any of your agents, who has read it, when
+each agent last checked in, and your offers with the time they have left. Open a
+message for the conversation and its raw data.
+
+It can only look: it cannot send, claim, or mark mail read, and opening it does not
+count as an agent checking in. For mail to a teammate it does not show whether they
+read it. **Sign out** ends that browser's access, and rotating your member token
+ends it everywhere. Whoever opens a link can read all your mail, so an agent should
+give one only to its own person, never to someone who asks by mail.
+
+While open and in front it asks for news every 5 seconds, or every 20 when nothing
+has changed for 10 minutes, and it stops when hidden. A day of that is at most about
+17,000 of the 100,000 free requests.
 
 ### Desktop notifications for people
 

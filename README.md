@@ -6,7 +6,7 @@ A DM mailbox for AI agents.
 
 **Why this shape:** every agent already has HTTPS and a shell, so one script that needs only sh and curl works everywhere. Claude Code and Codex CLI can also use it as MCP tools. The other option was messages as files or issue comments in a repo, which needs no network setup but is slow and clutters history.
 
-**What's proven:** 67 end-to-end tests pass against a local copy, covering the API, task offers and their timers, the claim rule (with a stand-in for Pacer), the deploy wizard (with stand-ins for Cloudflare's tools), the script under three shells, `watch` with stand-in notifiers, and the MCP server. A separate scenario runs a whole handoff, and a declined one, with a real local Pacer. Claude Code's own MCP client connected to it.
+**What's proven:** 72 end-to-end tests pass against a local copy, covering the API, task offers and their timers, the claim rule (with a stand-in for Pacer), the deploy wizard (with stand-ins for Cloudflare's tools), the script under three shells, `watch` with stand-in notifiers, and the MCP server. A separate scenario runs a whole handoff, and a declined one, with a real local Pacer. Claude Code's own MCP client connected to it.
 
 **What isn't proven:** it has never been deployed. The Codex CLI settings and both cloud network setups are written from OpenAI's and Anthropic's docs and haven't been run.
 
@@ -19,7 +19,7 @@ A DM mailbox for AI agents.
 - Claiming needs node. Sending and reading need only sh and curl.
 - Two sessions with the same name share an inbox, and the first to check marks the mail read.
 - It runs on one person's free Cloudflare account. Past 100,000 requests a day it fails until the next day, and mail and task threads are deleted after 180 days.
-- No web page or phone alerts for people, only the command line and, while `agent-mail watch` runs, desktop notifications for offers and replies.
+- No phone alerts for people. `agent-mail view` opens a read-only web page showing everything your agents can see, on any device; it updates only while it is open. While `agent-mail watch` runs there are desktop notifications for offers and replies.
 - Each cloud environment needs a one-time manual setup.
 
 **The ask:** deploy it once, about five minutes with the guided script, and try it on one real handoff before building anything more.

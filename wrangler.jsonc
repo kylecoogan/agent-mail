@@ -13,7 +13,7 @@
   // Offer expiry is not part of it: each offer's deadlines run on the mailbox's own alarm.
   "triggers": { "crons": ["17 9 * * *"] },
   "vars": { "RETENTION_DAYS": "180" },
-  // Lets the Worker serve the curl script at /cli.
-  "rules": [{ "type": "Text", "globs": ["**/*.sh"], "fallthrough": true }],
+  // Lets the Worker serve the curl script at /cli and the state view at /view.
+  "rules": [{ "type": "Text", "globs": ["**/*.sh", "**/*.html"], "fallthrough": true }],
   "observability": { "enabled": true }
 }
