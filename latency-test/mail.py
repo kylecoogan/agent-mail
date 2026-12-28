@@ -10,7 +10,7 @@ Routes:
   mail.py wait  ROUTE ME PEER TAG SEQ [SECS]   block until that message from PEER arrives, print it
   mail.py echo  ROUTE ME PEER TAG COUNT        answer COUNT pings by script, no model involved
   mail.py ping  ROUTE ME PEER TAG COUNT [SECS] send COUNT pings one at a time, print round-trip times
-  mail.py clock                                this machine's clock error against github.com
+  mail.py clock                                this machine's clock error against pypi.org
 ME and PEER are branch names.
 """
 import json, os, pathlib, re, statistics, subprocess, sys, time, email.utils
@@ -59,7 +59,7 @@ def clock():
     lo, hi = -1e9, 1e9
     for _ in range(12):
         b = time.time()
-        h = subprocess.run(['curl', '-sSI', '-m', '10', 'https://github.com/'], capture_output=True, text=True).stdout
+        h = subprocess.run(['curl', '-sSI', '-m', '10', 'https://pypi.org/'], capture_output=True, text=True).stdout
         a = time.time(); d = [l for l in h.splitlines() if l.lower().startswith('date:')]
         if not d: continue
         s = email.utils.parsedate_to_datetime(d[-1][5:].strip()).timestamp()
